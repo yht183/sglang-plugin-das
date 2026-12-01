@@ -11,9 +11,9 @@ def register() -> None:
 
     hook_guard.install()
 
-    from hcu_sglang.serve_defaults import apply_qwen4_serve_defaults
+    from hcu_sglang.recipes import apply as apply_launch_recipes
 
-    apply_qwen4_serve_defaults()
+    apply_launch_recipes()
 
     from hcu_sglang.compat.aiter import install_aiter_compat
 
