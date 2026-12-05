@@ -6179,3 +6179,18 @@ decode 和 FA selector。TP4 和 TP4/EP4 也记录到 FA FP8 paged prefill。
 每种布局文本 10/10、原生图像 1/1、性能请求 24/24。OpenAI Chat
 图像用例仍受镜像的模板丢图问题影响。L0 通过。全量 unittest 中的
 MiniMax H3 USP 导入错误与此前的 upstream 基线复现一致。
+
+## 2026-12-05 Qwen4 BF16 DP/EP 的 MoE-C 接入
+
+标准 MoE dispatcher 向 AITER 保留全局 top-k 专家 ID。W16A16
+MoE-C 使用本地专家数选型，加载时按 MoE-C 布局打包本地权重，执行时
+传入全局专家数及 dispatcher 的专家映射。运行依赖 AITER 分支
+`fix/qwen4-w16a16-dpep@0118697` 的 gfx936 EP2 和 EP4 配置。
+
+基于 `86248fa`，在 bw46、DTK 26.10、镜像 `6d002051af81` 上使用
+SGLang 0.5.22 和 adapter `566b35` 验证。DP2EP2 和 DP4EP4 通过
+服务健康检查和 EAGLE CUDA Graph 捕获。所有 rank 记录到 MoE-C 和
+FA prefill 选点。Triton MoE 的 DP2EP2 对照也记录到 FA prefill 选点。
+两种 AITER 布局文本 smoke 均为 10/10。AITER 算子对拍 4 项，
+插件专项测试 4 项，L0 通过。全量 unittest 的 MiniMax H3 USP
+用例仍遇到镜像中的 `current_platform` 导入错误。
