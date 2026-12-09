@@ -37,6 +37,26 @@ def target_verify(
     retrieve_parent_token: torch.Tensor,
     **kwargs,
 ) -> torch.Tensor:
+    if get_bool_env_var("SGLANG_HCU_GDN_HIP_DELTA_RULE"):
+        from hcu_sglang.layers.gdn_fused import verify_decode
+
+        out = verify_decode(
+            A_log,
+            dt_bias,
+            q,
+            k,
+            v,
+            a,
+            b,
+            ssm_states,
+            cache_indices,
+            query_start_loc,
+            intermediate_states_buffer,
+            intermediate_state_indices,
+            retrieve_parent_token,
+        )
+        if out is not None:
+            return out
     if not _use_decode_aiter_linear_attn:
         return fused_sigmoid_gating_delta_rule_update(
             A_log=A_log,
@@ -86,3 +106,46 @@ def target_verify(
             cache_steps=cache_steps,
             retrieve_parent_token=retrieve_parent_token,
         )
+
+
+def decode(
+    self,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ssm_states: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    **kwargs,
+) -> torch.Tensor:
+    """TritonGDNKernel.decode, with the HIP delta rule for the B <= 8 case."""
+    from hcu_sglang.layers.gdn_fused import recurrent_decode
+    from sglang.srt.utils import get_bool_env_var
+
+    if get_bool_env_var("SGLANG_HCU_GDN_HIP_DELTA_RULE"):
+        out = recurrent_decode(
+            A_log, dt_bias, q, k, v, a, b, ssm_states, cache_indices,
+            query_start_loc,
+        )
+        if out is not None:
+            return out
+    return fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        b=b,
+        initial_state_source=ssm_states,
+        initial_state_indices=cache_indices,
+        cu_seqlens=query_start_loc,
+        use_qk_l2norm_in_kernel=True,
+        softplus_beta=1.0,
+        softplus_threshold=20.0,
+    )

@@ -18,6 +18,12 @@ from sglang.srt.utils import get_bool_env_var
 
 _use_decode_aiter_linear_attn = get_bool_env_var("SGLANG_USE_AITER_LINEAR_ATTN")
 
+# HIP delta rule for the packed decode. The Triton tile runs one 32-lane group
+# per 32 v columns, which on this part is 128 CTAs at B=1 and leaves most of the
+# machine idle; the HIP kernel splits K inside the group instead. Off by
+# default: opt in with SGLANG_HCU_GDN_HIP_DELTA_RULE=1.
+_use_hip_packed_decode = get_bool_env_var("SGLANG_HCU_GDN_HIP_DELTA_RULE")
+
 
 @triton.jit(do_not_specialize=["T"])
 def fused_recurrent_gated_delta_rule_fwd_kernel(
@@ -366,6 +372,24 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
+    if _use_hip_packed_decode:
+        from hcu_sglang.layers.gdn_fused import packed_decode as _hip_packed_decode
+
+        hip_out = _hip_packed_decode(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            scale,
+            initial_state,
+            out,
+            ssm_state_indices,
+            use_qk_l2norm_in_kernel,
+        )
+        if hip_out is not None:
+            return out, initial_state
+
     # Single-token TP4 decode otherwise launches only 48 CTAs and uses over
     # 200 registers per thread. Smaller value tiles expose 192 independent
     # CTAs without changing the recurrence or its one-warp K reductions.

@@ -56,6 +56,10 @@ def register() -> None:
             "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.target_verify",
             replacement_triton_gdn_target_verify,
         ),
+        (
+            "sglang.srt.layers.attention.linear.kernels.gdn_triton.TritonGDNKernel.decode",
+            replacement_triton_gdn_decode,
+        ),
     )
     for target, hook in hooks:
         logger.info("[hcu_sglang] register REPLACE hook: %s", target)
@@ -84,6 +88,14 @@ def replacement_fused_recurrent_gated_delta_rule_packed_decode(*args, **kwargs):
         return get_original_attr(_FUSED_RECURRENT_MODULE, "fused_recurrent_gated_delta_rule_packed_decode")(*args, **kwargs)
     from hcu_sglang.layers.attention.fla import fused_recurrent_source
     return fused_recurrent_source.fused_recurrent_gated_delta_rule_packed_decode(*args, **kwargs)
+
+
+def replacement_triton_gdn_decode(*args, **kwargs):
+    from hcu_sglang.utils.detection import is_hcu
+    if not is_hcu():
+        return get_original_attr(_GDN_TRITON_MODULE, "TritonGDNKernel.decode")(*args, **kwargs)
+    from hcu_sglang.layers.attention.fla import gdn_verify_source
+    return gdn_verify_source.decode(*args, **kwargs)
 
 
 def replacement_triton_gdn_target_verify(*args, **kwargs):
