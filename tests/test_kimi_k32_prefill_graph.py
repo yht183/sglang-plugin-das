@@ -30,7 +30,7 @@ class Buf:
 class TestK32PrefillGraph(unittest.TestCase):
     def setUp(self):
         source = Path(__file__).resolve().parents[1] / "hcu_sglang/models/kimi_k32_flash/prefill_graph.py"
-        spec = importlib.util.spec_from_file_location("graph_target", source)
+        spec = importlib.util.spec_from_file_location("fixture.graph_target", source)
         self.target = importlib.util.module_from_spec(spec)
         self.batch = SimpleNamespace(
             batch_size=1, forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
@@ -113,3 +113,38 @@ class TestK32PrefillGraph(unittest.TestCase):
         with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="0"):
             with self.assertRaises(ValueError):
                 self.target.ShortPrefillGraph()
+
+    def test_moe_prefill_warmup_capture_and_replay(self):
+        cuda = self.target.torch.cuda
+        cuda.is_current_stream_capturing = lambda: False
+        cuda.graph_pool_handle = lambda: "pool"
+        self.target.torch.bfloat16 = "int64"
+        self.target.torch.empty_like = lambda x: Buf(0, x.numel())
+        runner = self.target.MoEPrefillGraph()
+        test = self
+
+        class Expert:
+            layer_idx = 0
+            benchmark = "prefill"
+            generator = "moe_rng"
+
+            def __call__(self, x, *, prefill, residual):
+                test.assertTrue(prefill)
+                test.events.append("expert")
+                return Buf(x.val + residual.val)
+
+        layer = Expert()
+        route = SimpleNamespace(capture_routing=nullcontext)
+        with patch.dict("sys.modules", {"fixture.routing": route}), patch.object(
+                Buf, "record_stream", lambda buf, stream: None, create=True):
+            runner(layer, Buf(1), Buf(2))
+            runner(layer, Buf(3), Buf(4))
+            runner(layer, Buf(5), Buf(6))
+            self.assertEqual(self.events, ["expert", "moe_rng", "begin", "expert", "end", "replay", "replay"])
+            self.assertEqual([buf.val for buf in runner.buffers[:2]], [5, 6])
+            layer.benchmark = ""
+            self.assertEqual(runner(layer, Buf(7), Buf(8)).val, 15)
+            layer.benchmark = "prefill"
+            cuda.is_current_stream_capturing = lambda: True
+            self.assertEqual(runner(layer, Buf(2), Buf(3)).val, 5)
+            self.assertEqual(self.events[-2:], ["expert", "expert"])

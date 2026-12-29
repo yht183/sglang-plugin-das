@@ -78,3 +78,50 @@ class ShortPrefillGraph:
                     buf.copy_(value)
         graph.replay()
         return output.clone()
+
+
+class MoEPrefillGraph:
+    def __init__(self):
+        self.stream = torch.cuda.Stream()
+        self.pool = torch.cuda.graph_pool_handle()
+        self.buffers = None
+        self.graphs = {}
+
+    def __call__(self, moe, x, residual):
+        if (not moe.benchmark or torch.cuda.is_current_stream_capturing()
+                or x.dtype != torch.bfloat16 or x.shape != residual.shape or x.dtype != residual.dtype):
+            return moe(x, prefill=True, residual=residual)
+        index = moe.layer_idx
+        main = torch.cuda.current_stream()
+        if index not in self.graphs:
+            self.stream.wait_stream(main)
+            with torch.cuda.stream(self.stream):
+                result = moe(x, prefill=True, residual=residual)
+                result.record_stream(main)
+            main.wait_stream(self.stream)
+            self.graphs[index] = None
+            return result
+        if self.buffers is None:
+            self.buffers = torch.empty_like(x), torch.empty_like(residual), torch.empty_like(x)
+        inputs, skip, output = self.buffers
+        inputs.copy_(x)
+        skip.copy_(residual)
+        graph = self.graphs[index]
+        if graph is None:
+            from .routing import capture_routing
+
+            self.stream.wait_stream(main)
+            with get_parallel().tp_group.graph_capture(stream=self.stream), capture_routing():
+                graph = torch.cuda.CUDAGraph()
+                graph.register_generator_state(moe.generator)
+                graph.capture_begin(pool=self.pool, capture_error_mode="thread_local")
+                try:
+                    output.copy_(moe(inputs, prefill=True, residual=skip))
+                finally:
+                    graph.capture_end()
+            main.wait_stream(self.stream)
+            self.graphs[index] = graph
+            if index == 0:
+                logger.info("K3.2 MoE graph captured for %d new tokens", x.shape[0])
+        graph.replay()
+        return output.clone()

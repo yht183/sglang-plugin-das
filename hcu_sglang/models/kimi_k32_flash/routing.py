@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 import fcntl
 import functools
@@ -51,10 +53,23 @@ def _library():
     return lib
 
 
+_moe_capture = ContextVar("k32_moe_capture", default=False)
+
+
+@contextmanager
+def capture_routing():
+    _library()
+    token = _moe_capture.set(True)
+    try:
+        yield
+    finally:
+        _moe_capture.reset(token)
+
+
 def _supported(x):
     return (x.is_cuda and x.is_contiguous() and x.ndim == 2 and 1024 <= x.shape[0] <= 32768
             and torch.cuda.get_device_properties(x.device).gcnArchName.split(":")[0] == "gfx936"
-            and not torch.cuda.is_current_stream_capturing())
+            and (not torch.cuda.is_current_stream_capturing() or _moe_capture.get()))
 
 
 def select_random(ranking, scores, k):

@@ -143,6 +143,7 @@ class DecoderLayer(nn.Module):
         attention = KimiK32DeltaAttention if config.is_kda_layer(index) else KimiK32MoBA
         self.self_attn = attention(config, index, quant_config, f"{prefix}.self_attn")
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
+        self.moe_graph = None
         self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
         self.pipeline_kda = (
             attention is KimiK32DeltaAttention and fast_prefill()
@@ -185,6 +186,8 @@ class DecoderLayer(nn.Module):
                 x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
             )
         if self.fuse_residual and prefill and x.size(0) >= 1024:
+            if self.moe_graph is not None and batch.batch_size == 1 and x.size(0) == 4000:
+                return self.moe_graph(self.block_sparse_moe, moe_input, x)
             return self.block_sparse_moe(moe_input, prefill=True, residual=x)
         return x + self.block_sparse_moe(moe_input, prefill=prefill)
 
@@ -220,6 +223,13 @@ class TextBody(nn.Module):
             )
             for layer in self.layers:
                 layer.block_sparse_moe.shared_group = group
+            if (os.getenv("HCU_K32_MOE_GRAPH") == "1" and get_parallel().tp_size == 8
+                    and self.layers[0].fuse_residual and self.layers[0].block_sparse_moe.hip_routing):
+                from .prefill_graph import MoEPrefillGraph
+
+                graph = MoEPrefillGraph()
+                for layer in self.layers:
+                    layer.moe_graph = graph
 
     def forward(self, input_ids, positions, forward_batch, embeds=None, pp_proxy_tensors=None):
         if self.prefill_graph is not None and not self.capture and pp_proxy_tensors is None:

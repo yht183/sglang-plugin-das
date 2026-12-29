@@ -4,7 +4,7 @@ from unittest.mock import patch
 import torch
 
 from hcu_sglang.models.kimi_k32_flash.prefill import add_residual, mix, reduce_and_mix
-from hcu_sglang.models.kimi_k32_flash.routing import select_random, wrap_align
+from hcu_sglang.models.kimi_k32_flash.routing import capture_routing, select_random, wrap_align
 
 
 @unittest.skipUnless(torch.cuda.is_available() and
@@ -91,6 +91,34 @@ class K32RoutingTests(unittest.TestCase):
                                                 torch.arange(ids.numel(), device="cuda")))
                     rows = experts[:cnt // block].repeat_interleave(block)
                     self.assertTrue(torch.equal(rows[mask], ids.flatten()[valid.long()]))
+
+    def test_moe_capture_routing(self):
+        stream = torch.cuda.Stream()
+        graph = torch.cuda.CUDAGraph()
+        x = torch.rand((4000, 576), device="cuda")
+        y = torch.rand_like(x)
+        main = torch.cuda.current_stream()
+        stream.wait_stream(main)
+        with torch.cuda.stream(stream):
+            select_random(x, y, 16)
+        main.wait_stream(stream)
+        torch.cuda.synchronize()
+        with torch.cuda.stream(stream), capture_routing():
+            graph.capture_begin(capture_error_mode="thread_local")
+            try:
+                ids, weights = select_random(x, y, 16)
+            finally:
+                graph.capture_end()
+        main.wait_stream(stream)
+        for _ in range(3):
+            x.uniform_()
+            y.uniform_()
+            ref_ids, ref_weights = select_random(x, y, 16)
+            graph.replay()
+            self.assertTrue(torch.equal(ids, ref_ids))
+            self.assertTrue(torch.equal(weights, ref_weights))
+        with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
+            self.assertIsNone(select_random(x, y, 16))
 
     def test_guards(self):
         align = wrap_align(lambda *args: "fallback")
