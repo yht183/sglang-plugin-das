@@ -28,6 +28,10 @@ def around_resolve_model_cls(original, registry, architectures):
     if not is_hcu():
         return original(registry, architectures)
     requested = [architectures] if isinstance(architectures, str) else architectures
+    from hcu_sglang.models import kimi_k32_flash
+
+    if any(arch in requested for arch in kimi_k32_flash.ARCHITECTURES):
+        kimi_k32_flash.ensure_registered(registry)
     for package, prefix, supported in _FAMILIES.values():
         selected = supported.intersection(requested)
         if not selected:

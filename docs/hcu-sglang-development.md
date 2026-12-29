@@ -130,6 +130,8 @@
 
 - [2026-12-24 DeepSeek-V4.1 单机 DP8 MegaMoE 视觉输入](#2026-12-24-deepseek-v41-单机-dp8-megamoe-视觉输入)
 
+- [2026-12-29 Kimi K3.2 Flash W4A8 与 Eagle3 三候选静态适配](#2026-12-29-kimi-k32-flash-w4a8-与-eagle3-三候选静态适配)
+
 - [附录：布局、操作方式与汇总](#附录布局操作方式与汇总)
 - [2026-12-15 LTX-2.3 VAE 空间分块并行解码](#2026-12-15-ltx-23-vae-空间分块并行解码)
 - [2026-12-24 W4A8 专家权重延迟转置](#2026-12-24-w4a8-专家权重延迟转置)
@@ -8882,3 +8884,60 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 保留原有 HIP、DSpark 和线性草稿链检查。缺少模块绑定时补齐 `_hip`，对每个需要恢复的实例调用上游 `init_sparse_backend`，初始化成功后设置 `is_hip`。沿用 SGLang 的推测解码参数。
 
 基于 main 的 `6e3d66b`，在 SGLang 1.0.0 和 gfx938 环境运行 MiniMax M3.1 相关单测，60 项通过，覆盖逐实例初始化、非 DSpark 跳过和分叉草稿拒绝。八卡模型捕图和请求验证在 #420 发布线完成，本分支核对修复与测试文件一致，未重复整模测试。
+
+## 2026-12-29 Kimi K3.2 Flash W4A8 与 Eagle3 三候选静态适配
+
+### 范围与依据
+
+基于 SGLang v1.0.0 的 `168f85b3a1`、adapter-das 的 `0a9e6e1`、sglang-plugin-das 的 `4f49109`，本地分支 `feat/kimi-k32-flash-hcu` 仅修改 plugin。核对 K3.2 的 `model.py`、`eagle3.py`、`attn_res.py`、`moba_sparse_ops.py`、`moba_kv_cache.py` 及量化元数据。保留 SGLang 既有 K3 和 K3.1 路径。目标是 gfx938、TP8、EP1、PP1、BF16 KV、非统一内存、关闭两阶段 CUDA Graph 与 ReplaySSM 的单节点验证。
+
+| 参考输入 | config.json SHA256 | model.safetensors.index.json SHA256 |
+| --- | --- | --- |
+| k32-flash-w4a8 | `9c4b112818999f3d138fe979b001334c06fa0bc26061cca55e807244419a4f2d` | `53340eb4401a4575476ed5d90d0f27e1e2d658d1961e9cc4b589eecbf919c63d` |
+| Kimi-K3.2-Flash-Eagle3 | `4abb3d2c989bfa2142ea89c765c6f23387a42deec334e66bd93fd15cdde7e5fb` | `547e5f201c3b554d93d5ed87f84a7837ee684cf3ed8bff38e8aa27790516ea1b` |
+
+### 迁移步骤与算子核对
+
+1. `hcu_sglang/__init__.py`、`configs.py`、`models/registry.py`、`models/kimi_k32_flash/` 和 `tests/contracts/hcu_source_alignment_targets.json` 注册主模型、独立草稿和本地配置。沿用 K3 的视觉塔、投影、processor 及多模态入口。单独处理 K3.2 的数字 reasoning_effort_value、离散档位和生成前缀计数。架构原始配置文件只有通用 HF 占位类。
+2. `recipes.py` 限定 W4A8 和三候选参数。主干 45 层，词表 163840。严格检查原始 tensor 名称、专家号与分片完整性。W4 路由专家按 w1/w3 合入 w13，w2 单独加载，权重 I8 每字节两项、逐通道 FP32 scale。W8 线性层采用动态 INT8 激活。576 选 16，FP32 sigmoid 加校正偏置选择，按未加偏置的值归一化。2048 维 latent 先做 TP 归约再 RMSNorm，上投影后合入两个共享专家的输出。AttnRes 按 8 层分块，以 FP32 对各来源归一化打分并加权。
+3. 37 层 KDA 使用 latent 960，64 个头，K=64、V=128，门控下界 -5，卷积核 4。每 TP8 rank 卷积窗口为 [3,2048]，SSM 为 [8,128,64]。走插件 `HcuKDAKernel` 的 Triton 分支，跳过依赖等宽头的优化。四行 target verify 各自存中间态，经 `commit_mamba_states_after_verify` 提交最后接受位置。adapter 的 `features/gdn/fla_hcu_router.py` 和 `fla_hcu/conv1d_triton.py` 已有变长卷积、逐候选窗口和索引参数。需在目标镜像确认绑定顺序、stride 和回滚。优先由 plugin 管理 SlimQuant，显式设置 `SGLANG_PLUGINS=hcu`、`HCU_SLIMQUANT=0`。
+4. 8 层 MoBA 的层号从 1 开始为 6、12、18、24、30、36、42、45。32 个 Q 头拆分 192+64 维，1 个共享 KV 头，按 16 维旋转。独立 eager 路径在 BF16 池中保存旋转 K 和模拟 NVFP4 的重建值，路由采用 Q8K4 分组舍入，每 4 个 token 组成一块，选择最多 511 个完整历史块和因果当前块。仅从请求表已提交的前缀重建路由，当前批次单独做因果遮罩。该实现复制投影并重算路由，包含主机同步，显存及耗时与原生压缩内核有差异。
+5. 目标 W4A8 不含草稿。模块 `hcu_sglang.models.kimi_k32_flash.prepare_draft` 接收 `--source` 原 Eagle3 目录、`--target` W4A8 目录、`--output` 新目录。仅选择层 45 的 3488 个源张量，将每 32 个元素一组的 MXFP4（低半字节优先）和 MXFP8 按 UE8M0 scale 还原 BF16，保留独立 embedding 和 head。草稿不执行原 MXFP8 激活量化，需单验接受率。上下文取两端较小上限 1048576。使用 `--speculative-algorithm EAGLE3 --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-draft-model-quantization unquant` 及独立草稿路径。第 7、23、44 层按零基输出采样，最后一项替换成最终 AttnRes，13056 映射至 4352，后续反馈为归一化前残差。仅将每请求 1 到 4 行有效前缀写入草稿池，按请求复用锚点块排名并补新完成的块。
+6. `serving.py` 的独立测速开关 `HCU_K32_BENCHMARK` 默认关闭。测速使用未分块的完整请求分配槽位，再压缩输入为实际后缀，prefill 使用请求头指定前缀，decode 仅计算第 N 个输入。每请求独立随机初始化 MoBA 历史，均匀随机路由不同专家并实际计算。测速进程单独设置 `SGLANG_SIMULATE_ACC_LEN=4` 和 `SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token`，客户端填 `-spec-n 3`。真实请求与精度进程禁用全部模拟。
+
+### 验证边界
+
+索引检查覆盖 157442 个主模型键、3488 个草稿源键、1752 个计划输出键的映射和分片数。`tests/test_kimi_k32_flash.py` 的 9 项检查覆盖配置、长度、路由、请求字段和损坏权重拦截。执行 `python3 ci/l0_gate.py` 与导览快照检查。
+
+在 gfx936 的 TP8 节点用镜像 SHA256 `3310d9658da9b8a8b65eb659ed19102431bcc6783a0f5764d0d8f29a23a33e7d` 加载 45 层 W4A8 和 BF16 草稿。运行时为 SGLang 1.0.0、Torch 2.13.0、DTK 26.10、hcu-adapter 与 sgl-kernel 0.5.0（构建 g0a9e6e）。实际执行 3 步 top-k 1 的 Eagle3。8 和 2051 token 输入均完成 16 次校验、提出 48 个候选，接受数为 0。计数样例逐位置与主模型单步对照，12 个贪心 token 全部相同。3 道短算术题均正确。这些结果仅能验证基本请求链路。
+
+原始 Eagle3 分片 `model-00041-of-00049.safetensors` 的一份副本（SHA256 `f4d93d6f0aa7c97537321c6abfcc5d8e3f36f2f8013041466d13f8c1a4815411`）在字节区间 [538968064, 1866465280) 内连续全零，包含多处归一化权重、门控参数和部分词表。配置和索引哈希无法检出该问题。`prepare_draft` 在转换前后检查关键张量，并支持 `--check-only` 检查已有草稿。此检查不能代替与发布者哈希核对。使用完整分片重新转换并验证后才能评估接受率、精度和性能。仍需核对 1/2/3/4 行接受时的状态、MoBA 2048 边界、异长并发、工具及图片。测速另查随机历史隔离、首轮后缀、SSE 增量和显存上限。
+
+## 2026-12-29 Kimi K3.2 Flash W4A8 独立 Prefill 迁移
+
+### 用途与范围
+
+以 SGLang release/v1.0.1 的 `badc2d277c94`、plugin release/sglang_v1.0.1 的 `b8caf1e47ccf` 与 adapter 同名发布分支的 `92afc308c4e8` 为起点。保留上节的 1.0.0 验证记录。新结果仅用于文本独立 Prefill。测试使用 TP8、PP1、EP1、BF16、W4A8 Marlin、Triton KDA。镜像为 1.0.1.dev0 的 sf_b090 构建，镜像 SHA256 为 `108de5bcf689ba0a57711015b3aa86c366955b42ab86c2150e89ce5a87cf77cc`。镜像内 SGLang 和本地 release 的分布式导出符号存在差异，分片使用运行时 TP 组。
+
+### 代码与检查
+
+1. adapter 的 `infra/platform_seam.py` 将可选设备号传给 HIP 元数据接口或已初始化的设备接口，保留无参调用。plugin 沿用 1.0.1 的配置入口并对 K3.2 原始配置单独解析。主模型补齐 `_skip_vision` 和视觉塔生命周期。
+2. 仅在显式环境变量 `HCU_K32_BENCHMARK=prefill` 下，无草稿模型启动并禁用投机参数和额外状态窗口。常规模式保留 Eagle3 三候选限制。打开 cache report、禁用 radix cache 和图捕获，采用未分块完整请求。客户端每次提交完整 token 序列、目标前缀和并发请求头，分配私有 KV，计算后缀并报告命中数。每个 token 均匀随机选出 16 个不同专家，实际计算及归约。
+3. `HCU_K32_FAST_PREFILL=0` 选择 eager 基线，独立 Prefill 模式默认启用融合路径。优化版先对每层独立池一次性填充随机 K 和按 NVFP4 规则舍入后重建的值，正常写入新增 KV。长输入按连续查询行切分 TP，保持共享单头 K 和真实 Q8K4 打分，按因果边界选取最多 511 个历史块及当前块。短于 512 行时保留复制执行。每次按本地行计算门控和输出投影，再按行合并。Triton 在线 softmax 对同一查询的 32 个头共用所选数据，BF16 矩阵乘法和 FP32 累加。缓存仍为 BF16 重建值，不能按压缩格式估算容量。
+4. AttnRes 使用每行一个 Triton program，逐来源进行 FP32 归一化打分和在线加权，融合可选输出 RMSNorm。避免物化所有来源的 FP32 堆叠。仅启用独立 Prefill 时使用。镜像中的 FlashKDA `a248c48` 原生前向支持 K=V=128，K=64、V=128 形状检查拒绝，继续使用支持异宽的 Triton 路径。
+
+### 验证边界
+
+同镜像合成 BF16 输入对照覆盖 AttnRes 的 2、4、7 个来源及有无输出归一化，最大相对 L2 误差低于 3e-5。MoBA 在相同索引下对照 80、2048、2051 和 8000 token，最大相对 L2 误差低于 0.002。未将这些局部数值对照用作模型精度、草稿接受率或长上下文吞吐依据。
+
+### 可选 FlashKDA 测试
+
+在 `HCU_K32_BENCHMARK=prefill` 下显式设置 `HCU_K32_PAD_FLASHKDA=1`。仅处理单序列、无状态跟踪、BF16、原始 beta、下界 -5 的异宽输入。将 Q、K、门控、偏置和所选状态的最后一维补零至 128，保留 1/8 缩放与 128 维 V。每次读写当前请求独占的槽，回写时仅截取前 64 列。其他路径沿用原实现。对照 Triton 的随机输入长度为 80、4000、8000，输出相对 L2 误差不超过 0.0054，选中状态不超过 0.0037，其余槽位逐位相同。此路径缺省关闭。
+
+关闭默认多模态启动预热，使用指定请求头的文本请求预热。默认图片预热在 RGB 预处理处要求 CUDA 张量，图片支持未验证。调度器的输入统计先于后缀裁切，核实吞吐时对照模型入口记录的前缀、后缀和实际行数及客户端的缓存命中。对照随机输入下完整 MoBA 路由、分片及拼接与 eager 结果，覆盖 512、2051、8000 行输入和 0、4000、7481、7920 个前缀，最大相对 L2 误差小于 0.002。注册表与 KDA 变更分别更新本仓实现哈希和 AST 哈希，保留上游来源记录。
+
+### Prefill 测量结果
+
+在同一台 gfx936 TP8 节点上以相同部署包和参数比较 eager 与开启融合、补零 FlashKDA 的组合。输入 8000，单并发每档 16 条，均为有效结果。按后缀 8000、4000、80 排列，基线分别为 2212.31、2079.06、174.46 token/s，优化后为 8199.96、6853.75、249.13 token/s。重复优化组分别为 8200.42、6856.40、248.80 token/s。另一台同配置机器的单并发结果分别为 8300.60、7001.67、248.99 token/s。均按整机未命中吞吐计量。
+
+在第二台机器使用并发 2、上下文上限 8192、总预填充预算 16384 时，首轮后缀为 80 的 32 条请求合成 16 批，包含 Triton 首次编译。复测三档分别为 8261.00、7146.07、246.84 token/s。复测日志显示每批仅 1 个请求，仅代表该并发下的调度结果。未测试固定双序列热态。执行 11 项 K3.2 测试、4 项来源检查、L0 和导览快照检查。完整 unittest 与基准发布分支出现相同的依赖缺失及 SlimQuant AST 校验问题。

@@ -1,0 +1,120 @@
+import os
+
+from . import MODEL_TYPE
+
+
+def _is_flash(server):
+    config = server.tokenizer_manager.model_config.hf_config
+    return getattr(config, "model_type", None) == MODEL_TYPE
+
+
+def set_effort(request, numeric):
+    kwargs = dict(request.chat_template_kwargs or {})
+    tier = kwargs.pop("reasoning_effort", None) or request.reasoning_effort
+    if numeric is None:
+        numeric = kwargs.get("reasoning_effort_value")
+    if numeric is not None:
+        if type(numeric) is not int:
+            raise ValueError("reasoning_effort_value: Input should be a valid integer")
+        if numeric < 1:
+            raise ValueError("reasoning_effort_value: Input should be greater than or equal to 1")
+        if numeric > 100:
+            raise ValueError("reasoning_effort_value: Input should be less than or equal to 100")
+        kwargs["reasoning_effort_value"] = numeric
+    elif tier == "none":
+        kwargs["thinking"] = False
+    elif tier is not None:
+        levels = {"minimal": 20, "low": 20, "medium": 30, "high": 40,
+                  "xhigh": 50, "ultra": 100, "max": 100}
+        if tier not in levels:
+            raise ValueError(f"Unsupported K3.2 reasoning_effort {tier!r}")
+        kwargs["reasoning_effort_value"] = levels[tier]
+    request.chat_template_kwargs = kwargs
+    request.reasoning_effort = None
+
+
+async def around_chat(original, self, request, raw_request):
+    if _is_flash(self):
+        payload = await raw_request.json() if raw_request is not None else {}
+        try:
+            set_effort(request, payload.get("reasoning_effort_value"))
+        except ValueError as exc:
+            return self.create_error_response(str(exc), param="reasoning_effort_value")
+        if self.encoding_adapter is not None:
+            self.encoding_adapter.uncounted_prompt_tokens = 0
+    return await original(self, request, raw_request)
+
+
+def benchmark_mode():
+    mode = os.getenv("HCU_K32_BENCHMARK", "")
+    if mode not in ("", "prefill", "decode"):
+        raise ValueError(f"Unknown HCU_K32_BENCHMARK mode {mode!r}")
+    return mode
+
+
+def fast_prefill():
+    return benchmark_mode() == "prefill" and os.getenv("HCU_K32_FAST_PREFILL", "1") == "1"
+
+
+def benchmark_prefix(mode, request, headers):
+    if not isinstance(request.prompt, list) or not request.prompt or type(request.prompt[0]) is not int:
+        raise ValueError("K3.2 benchmarks require a single token-id prompt")
+    n = len(request.prompt)
+    if mode == "decode":
+        if not (request.stream and request.ignore_eos and request.return_token_ids):
+            raise ValueError("Decode benchmark requires streaming token IDs and ignore_eos")
+        return n - 1
+    prefix = int(headers["x-benchmark-prefix-length"])
+    concurrency = int(headers["x-benchmark-concurrency"])
+    if not 0 <= prefix < n or concurrency <= 0 or request.max_tokens != 1:
+        raise ValueError("Invalid K3.2 prefill workload")
+    return prefix
+
+
+def after_completion(result, self, request, raw_request=None):
+    mode = benchmark_mode()
+    if mode and _is_flash(self) and raw_request is not None:
+        adapted, _ = result
+        prefix = benchmark_prefix(mode, request, raw_request.headers)
+        adapted.extra_key = f"k32-benchmark-{prefix}"
+    return result
+
+
+def after_extend(result, self):
+    if not benchmark_mode() or self.model_config.hf_config.model_type != MODEL_TYPE:
+        return result
+    marker = "k32-benchmark-"
+    if not any((r.extra_key or "").startswith(marker) for r in self.reqs):
+        return result
+    import torch
+    from sglang.srt.runtime_context import get_memory
+
+    if not get_memory().disable_radix_cache or self.return_logprob or self.mamba_track_mask is not None:
+        raise ValueError("K3.2 benchmarks require private KV without prefix sharing or logprobs")
+    spans, prefixes = [], []
+    start = 0
+    for req, size in zip(self.reqs, self.extend_lens):
+        if (not (req.extra_key or "").startswith(marker) or req.prefix_len
+                or size != len(req.origin_input_ids) or req.output_ids):
+            raise ValueError("K3.2 benchmark requires full, unretracted, unchunked prompts")
+        prefix = int(req.extra_key[len(marker):])
+        if not 0 <= prefix < size:
+            raise ValueError("Invalid benchmark prefix")
+        spans.append(slice(start + prefix, start + size))
+        prefixes.append(prefix)
+        start += size
+    suffixes = [sl.stop - sl.start for sl in spans]
+    count = sum(suffixes)
+    ids = self.prefill_input_ids_cpu
+    compact = torch.empty(count, dtype=ids.dtype, pin_memory=ids.is_pinned())
+    torch.cat([ids[sl] for sl in spans], out=compact)
+    self.prefill_input_ids_cpu = compact
+    self.out_cache_loc = torch.cat([self.out_cache_loc[sl] for sl in spans])
+    self.prefix_lens = prefixes
+    self.extend_lens = suffixes
+    self.extend_num_tokens = count
+    self.extend_logprob_start_lens = suffixes.copy()
+    for req, prefix in zip(self.reqs, prefixes):
+        req.prefix_len = prefix
+        req.cached_tokens = req.cached_tokens_device = prefix
+    return result

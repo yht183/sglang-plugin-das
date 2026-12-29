@@ -216,6 +216,9 @@ def _register() -> None:
     alignment.register_hooks()
     from hcu_sglang.utils.detection import is_hcu
     if is_hcu():
+        from hcu_sglang.models import kimi_k32_flash
+
+        kimi_k32_flash.register_hooks()
         from hcu_sglang.layers.moe import deepep_current, deepep_fp8
         from sglang.srt.environ import envs
 

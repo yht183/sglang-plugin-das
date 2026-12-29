@@ -1772,7 +1772,7 @@
     },
     {
       "target": "hcu_sglang/models/registry.py",
-      "target_sha256": "b392227d83db41dfea7a9a17701cf5f7ebf1cf9e0ae2a800bd8a028e04ea313a",
+      "target_sha256": "858b3df42e15b79510f5d6bc278dfdbd4620c6904b4bfbad3a95d4e817aea505",
       "provenance": "original_plugin_adapter",
       "sources": [
         {

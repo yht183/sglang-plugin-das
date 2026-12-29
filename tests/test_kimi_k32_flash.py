@@ -1,0 +1,189 @@
+import unittest
+from unittest.mock import patch
+from collections import Counter
+from io import BytesIO
+from types import SimpleNamespace
+
+from hcu_sglang import recipes
+from hcu_sglang.models.kimi_k32_flash import AUX_LAYERS, validate_spec
+from hcu_sglang.models.kimi_k32_flash.layout import query_layout, query_slice
+from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
+    check_weight_bytes, draft_config, plan_weights,
+)
+from hcu_sglang.models.kimi_k32_flash.serving import benchmark_prefix, set_effort
+from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count
+
+
+def spec(**changes):
+    options = dict(
+        speculative_algorithm="EAGLE3", speculative_num_steps=3, speculative_eagle_topk=1,
+        speculative_num_draft_tokens=4, speculative_draft_model_path="draft",
+        speculative_draft_model_quantization="unquant",
+    )
+    return SimpleNamespace(**(options | changes))
+
+
+def checkpoint():
+    text = dict(
+        model_type="kimi_k32_flash_text", hidden_size=4352, num_hidden_layers=45,
+        num_attention_heads=32, num_experts=576, num_experts_per_token=16, num_shared_experts=2,
+        moe_intermediate_size=2048, routed_expert_hidden_size=2048, routed_scaling_factor=1.0,
+        moba_config=dict(block_size=4, topk=512), linear_attn_config=dict(head_dim=64, head_v_dim=128),
+        vocab_size=163840, attn_res_block_size=8, rms_norm_eps=1e-5,
+        bos_token_id=163584, eos_token_id=163585, pad_token_id=163839,
+        max_position_embeddings=10485760,
+    )
+    return dict(
+        model_type="kimi_k32_flash", architectures=["KimiK32FlashForConditionalGeneration"],
+        dtype="bfloat16", text_config=text,
+        quantization_config=dict(quant_method="slimquant_w4a8", activation_scheme="dynamic"),
+    )
+
+
+class KimiK32MetadataTests(unittest.TestCase):
+    def test_kvv_numeric_effort(self):
+        request = SimpleNamespace(chat_template_kwargs={}, reasoning_effort="low")
+        set_effort(request, 100)
+        self.assertEqual(request.chat_template_kwargs, {"reasoning_effort_value": 100})
+        self.assertIsNone(request.reasoning_effort)
+        for invalid in (False, 0, 101, 1.5, "75"):
+            with self.assertRaises(ValueError):
+                set_effort(request, invalid)
+
+    def test_prefill_shards(self):
+        for count in (80, 511, 512, 519, 2051, 4000, 8000, 32001):
+            for tp in (1, 2, 4, 8):
+                spans = [query_slice(count, i, tp) for i in range(tp)]
+                if count < 512:
+                    self.assertEqual(spans, [(0, count, count)] * tp)
+                    continue
+                self.assertEqual(spans[0][0], 0)
+                self.assertEqual(spans[-1][1], count)
+                for (lo, hi, stride), nxt in zip(spans, spans[1:]):
+                    self.assertEqual(hi, nxt[0])
+                    self.assertEqual(hi - lo, stride)
+                    self.assertEqual(stride, nxt[2])
+                self.assertGreater(spans[-1][1], spans[-1][0])
+
+    def test_benchmark_prefix(self):
+        request = SimpleNamespace(prompt=[1000] * 128, stream=True, return_token_ids=True,
+                                  ignore_eos=True, max_tokens=4096)
+        self.assertEqual(benchmark_prefix("decode", request, {}), 127)
+        request.max_tokens = 1
+        headers = {"x-benchmark-prefix-length": "119", "x-benchmark-concurrency": "2"}
+        self.assertEqual(benchmark_prefix("prefill", request, headers), 119)
+        headers["x-benchmark-prefix-length"] = "128"
+        with self.assertRaises(ValueError):
+            benchmark_prefix("prefill", request, headers)
+
+    def test_single_chain(self):
+        validate_spec(spec())
+        for key, value in (
+            ("speculative_num_steps", 2), ("speculative_num_draft_tokens", 3),
+            ("speculative_algorithm", "DSPARK"), ("speculative_eagle_topk", 2),
+            ("speculative_draft_model_quantization", "slimquant_w4a8_marlin"),
+            ("speculative_draft_model_path", None),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_spec(spec(**{key: value}))
+
+    def test_recipe_excludes_other_drafts(self):
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        base = "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
+        for options, expected in ((spec(), True), (spec(speculative_num_draft_tokens=3), False)):
+            tokens = base.split()
+            for name, value in vars(options).items():
+                tokens += ["--" + name.replace("_", "-"), str(value)]
+            args = recipes.parse_launch_args(tokens)
+            facts = recipes.describe_checkpoint(checkpoint(), args)
+            self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected)
+
+    def test_prefill_recipe(self):
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        self.assertIn("gfx936", recipe["hcu_archs"])
+        args = recipes.parse_launch_args(
+            "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton".split()
+        )
+        for mode in ("", "decode", "prefill"):
+            with patch.dict("os.environ", HCU_K32_BENCHMARK=mode):
+                facts = recipes.describe_checkpoint(checkpoint(), args)
+                self.assertEqual(recipes._match_rule(recipe["match"], facts, args), mode == "prefill")
+
+    def test_verify_and_variable_acceptance(self):
+        for mode, valid in (("verify", [4] * 4), ("extend", [1, 2, 3, 4]), ("decode", [1] * 4)):
+            batch = SimpleNamespace(
+                batch_size=4,
+                forward_mode=SimpleNamespace(
+                    is_decode=lambda: mode == "decode", is_target_verify=lambda: mode == "verify",
+                    is_draft_extend_v2=lambda: mode == "extend",
+                ),
+                spec_info=SimpleNamespace(
+                    draft_token_num=4, num_accept_tokens=SimpleNamespace(tolist=lambda: valid)
+                ),
+            )
+            width = 1 if mode == "decode" else 4
+            self.assertEqual(query_layout(batch, 4 * width), ([width] * 4, valid))
+            with self.assertRaises(ValueError):
+                query_layout(batch, 3 * width)
+            if mode == "extend":
+                valid[0] = 0
+                with self.assertRaises(ValueError):
+                    query_layout(batch, 16)
+
+    def test_draft_only_config(self):
+        source, target = checkpoint(), checkpoint()
+        source["text_config"].update(
+            max_position_embeddings=1048576, num_nextn_predict_layers=1,
+            eagle_config=dict(eagle_aux_hidden_state_layer_ids=list(AUX_LAYERS),
+                              eagle3_attn_res_recombine_last=True, index_share_for_mtp_iteration=True),
+        )
+        source["quantization_config"] = dict(config_groups={
+            "linear": dict(format="mxfp8", weights=dict(group_size=32)),
+            "experts": dict(format="mxfp4-pack-quantized", weights=dict(group_size=32)),
+        })
+        cfg = draft_config(source, target)
+        self.assertEqual((cfg["target_layer_count"], cfg["num_hidden_layers"]), (45, 1))
+        self.assertEqual(cfg["max_position_embeddings"], 1048576)
+        self.assertNotIn("linear_attn_config", cfg)
+        self.assertNotIn("quantization_config", cfg)
+        target["text_config"]["vocab_size"] += 1
+        with self.assertRaises(ValueError):
+            draft_config(source, target)
+
+    def test_draft_zero_and_missing_data(self):
+        check_weight_bytes(BytesIO(b"\0\0\x01\0"), 2, 2, "valid")
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            check_weight_bytes(BytesIO(b"\x01"), 0, 2, "short")
+        with self.assertRaisesRegex(ValueError, "All-zero"):
+            check_weight_bytes(BytesIO(bytes(8704)), 0, 8704, "hnorm.weight")
+        block = 8 * 1024**2
+        with self.assertRaisesRegex(ValueError, "All-zero"):
+            check_weight_bytes(BytesIO(b"a" * block + bytes(block) + b"b"), 0, 2 * block + 1, "head")
+
+    def test_expert_weight_pairs(self):
+        prefix = "language_model.model.layers.45.block_sparse_moe.experts"
+        names = [
+            f"{prefix}.{expert}.{part}.{suffix}"
+            for expert in range(576) for part in ("w1", "w2", "w3")
+            for suffix in ("weight_packed", "weight_scale")
+        ]
+        names.extend(f"language_model.model.layers.45.extra{i}.weight" for i in range(24))
+        names.extend(f"language_model.model.layers.45.extra{i}.weight_scale" for i in range(8))
+        names.append("language_model.model.layers.44.self_attn.key.weight")
+        plan = plan_weights(names, 45)
+        self.assertEqual(len(plan), 1752)
+        self.assertNotIn(names[-1], plan)
+        counts = Counter(destination(key)[0] for key in plan)
+        for key, count in counts.items():
+            self.assertEqual(count, expected_count(key, 576))
+        names[1] = "language_model.model.layers.45.wrong.weight_scale"
+        with self.assertRaises(ValueError):
+            plan_weights(names, 45)
+
+    def test_column_shards(self):
+        for shard, part in enumerate("qkv"):
+            key = f"model.layers.0.self_attn.{part}_conv1d.weight"
+            self.assertEqual(destination(key), ("model.layers.0.self_attn.qkv_conv1d.weight", shard, None))
+        for shard, part in enumerate(("gate", "up")):
+            key = f"moe.shared_experts.{part}_proj.weight_scale"
+            self.assertEqual(destination(key), ("moe.shared_experts.gate_up_proj.weight_scale", shard, None))

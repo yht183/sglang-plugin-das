@@ -94,6 +94,45 @@ _BUILTIN_RECIPES = {
             "SGLANG_ROCM_USE_AITER_MOE": "1",
         },
     },
+    "kimi-k32-flash-w4a8.yaml": {
+        "version": 1,
+        "name": "kimi-k32-flash-w4a8",
+        "hcu_archs": ["gfx936", "gfx938"],
+        "match": {
+            "family": "kimi_k32_flash_slimquant_w4a8",
+            "match_any": [
+                {
+                    "speculative_algorithm": "EAGLE3",
+                    "speculative_num_steps": "3",
+                    "speculative_eagle_topk": "1",
+                    "speculative_num_draft_tokens": "4",
+                    "speculative_draft_model_quantization": "unquant",
+                    "has_draft_path": True,
+                },
+                {
+                    "k32_benchmark": "prefill",
+                    "speculative_algorithm": None,
+                    "has_draft_path": False,
+                },
+            ],
+            "text_model_type": "kimi_k32_flash_text",
+            "hidden_size": 4352,
+            "num_experts": 576,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 45,
+            "dtype": "bfloat16",
+            "quantization": "slimquant_w4a8_marlin",
+            "tp_size": "8",
+            "ep_size": "1",
+            "pp_size": "1",
+            "moe_runner_backend": "auto",
+            "linear_attn_prefill_backend": "triton",
+        },
+        "env": {
+            "SGLANG_USE_INT4_W4A8": "1",
+            "SGLANG_W4A8_TPMOE_BACKEND": "triton",
+        },
+    },
     "kimi-k3-w4a8.yaml": {
         "version": 1,
         "name": "kimi-k3-w4a8",
@@ -267,7 +306,19 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
 
     architecture = (config.get("architectures") or [None])[0]
     family = None
-    if ((config.get("model_type"), architecture) in (
+    if (config.get("model_type") == "kimi_k32_flash"
+            and architecture == "KimiK32FlashForConditionalGeneration"
+            and text.get("model_type") == "kimi_k32_flash_text"
+            and text.get("num_experts_per_token") == 16
+            and text.get("routed_expert_hidden_size") == 2048
+            and isinstance(quant, dict)
+            and quant.get("quant_method") == "slimquant_w4a8"
+            and quant.get("activation_scheme") == "dynamic"
+            and all(spec is None or spec == quant for spec in (
+                config.get("compression_config"), text.get("compression_config"),
+                text.get("quantization_config")))):
+        family = "kimi_k32_flash_slimquant_w4a8"
+    elif ((config.get("model_type"), architecture) in (
             ("kimi_k3", "KimiK3ForConditionalGeneration"),
             ("kimi_k31", "KimiK31ForConditionalGeneration"))
             and (compression or quant)
@@ -303,6 +354,14 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "pp_size": args.get("pp_size", "1"),
         "moe_runner_backend": args.get("moe_runner_backend", "auto"),
         "linear_attn_prefill_backend": args.get("linear_attn_prefill_backend"),
+        "k32_benchmark": os.getenv("HCU_K32_BENCHMARK"),
+        "speculative_algorithm": args.get("speculative_algorithm"),
+        "speculative_num_steps": args.get("speculative_num_steps"),
+        "speculative_eagle_topk": args.get("speculative_eagle_topk"),
+        "speculative_num_draft_tokens": args.get("speculative_num_draft_tokens"),
+        "speculative_draft_model_quantization": args.get("speculative_draft_model_quantization"),
+        "has_draft_path": isinstance(args.get("speculative_draft_model_path"), str)
+        and bool(args["speculative_draft_model_path"]),
         "source_model_type": text.get("source_model_type"),
         "qwen_27b_format": _qwen_27b_format(text, quant, compression, args),
         "is_35b": text.get("hidden_size") == 2048 and text.get("num_experts") == 256,
@@ -665,6 +724,8 @@ _VALUE_KEYS = (
     "quantization", "kv_cache_dtype", "attention_backend", "speculative_algorithm",
     "dtype", "context_length", "moe_runner_backend", "prefill_delayer_queue_min_ratio",
     "ple_offload_backend", "linear_attn_prefill_backend",
+    "speculative_num_steps", "speculative_eagle_topk", "speculative_num_draft_tokens",
+    "speculative_draft_model_path", "speculative_draft_model_quantization",
 )
 
 

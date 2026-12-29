@@ -1,0 +1,101 @@
+import torch
+import triton
+import triton.language as tl
+
+
+def padded_kda(q, k, v, g, beta, a_log, dt_bias, states, indices):
+    import flash_kda
+    from torch.nn.functional import pad
+
+    slot = indices.view(-1).long()
+    state = pad(states.index_select(0, slot), (0, 64))
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    flash_kda.fwd(
+        pad(q, (0, 64)), pad(k, (0, 64)), v.contiguous(), pad(g.to(q.dtype), (0, 64)),
+        beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.float().contiguous(),
+        pad(dt_bias.view(-1, 64).float(), (0, 64)), -5.0, state, state, enable_cp=False,
+    )
+    states.index_copy_(0, slot, state[..., :64])
+    return out
+
+
+@triton.jit
+def _mix_kernel(Sources, Score, Project, Norm, Output, EPS: tl.constexpr,
+                N: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
+    col = tl.arange(0, BLOCK)
+    row = tl.program_id(0)
+    offsets = row * H + col
+    valid = col < H
+    score = tl.load(Score + col, valid, 0).to(tl.float32)
+    project = tl.load(Project + col, valid, 0).to(tl.float32)
+    w = score * project
+    x = tl.load(Sources[0] + offsets, valid, 0).to(tl.float32)
+    peak = tl.sum(x * w, 0) * tl.rsqrt(tl.sum(x * x, 0) / H + EPS)
+    total = 1.0
+    acc = x
+    for i in tl.static_range(1, N):
+        v = tl.load(Sources[i] + offsets, valid, 0).to(tl.float32)
+        s = tl.sum(v * w, 0) * tl.rsqrt(tl.sum(v * v, 0) / H + EPS)
+        new_peak = tl.maximum(s, peak)
+        old_weight = tl.exp(peak - new_peak)
+        new_weight = tl.exp(s - new_peak)
+        acc = acc * old_weight + v * new_weight
+        total = total * old_weight + new_weight
+        peak = new_peak
+    acc = acc / total
+    if Norm is not None:
+        scale = tl.rsqrt(tl.sum(acc * acc, 0) / H + EPS)
+        acc = acc * scale * tl.load(Norm + col, valid, 0).to(tl.float32)
+    tl.store(Output + offsets, acc, valid)
+
+
+def mix(x, blocks, score, project, eps, norm):
+    rows, h = x.shape
+    sources = tuple(t.contiguous() for t in (*blocks, x))
+    output = torch.empty_like(sources[-1])
+    _mix_kernel[(rows,)](sources, score, project, norm, output, eps,
+                         len(sources), h, triton.next_power_of_2(h), num_warps=4)
+    return output
+
+
+@triton.jit
+def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.constexpr,
+                   TOP: tl.constexpr, CHUNK: tl.constexpr, BN: tl.constexpr):
+    row = tl.program_id(0)
+    pos = row + prefix
+    head = tl.arange(0, H)
+    d = tl.arange(0, D)
+    qoffs = (row * H + head[:, None]) * D + d[None, :]
+    q = tl.load(Q + qoffs)
+    acc = tl.zeros((H, D), tl.float32)
+    peak = tl.full((H,), -float("inf"), tl.float32)
+    total = tl.zeros((H,), tl.float32)
+    length = tl.minimum(pos + 1, CHUNK * TOP)
+    for start in range(0, length, BN):
+        offsets = start + tl.arange(0, BN)
+        if Blocks is not None:
+            if pos >= CHUNK * TOP:
+                block = tl.load(Blocks + row * TOP + offsets // CHUNK)
+                tokens = block * CHUNK + offsets % CHUNK
+            else:
+                tokens = offsets
+        else:
+            tokens = offsets
+        valid = tokens <= pos
+        v = tl.load(Values + tokens[:, None] * D + d[None, :], valid[:, None], 0)
+        logits = tl.dot(q, tl.trans(v)) * (1.4426950408889634 / 16.0)
+        logits = tl.where(valid[None, :], logits, -float("inf"))
+        new_peak = tl.maximum(peak, tl.max(logits, 1))
+        p = tl.exp2(logits - new_peak[:, None])
+        old_weight = tl.exp2(peak - new_peak)
+        total = total * old_weight + tl.sum(p, 1)
+        acc = tl.dot(p.to(v.dtype), v, acc * old_weight[:, None])
+        peak = new_peak
+    tl.store(Output + qoffs, acc / total[:, None])
+
+
+def attend(q, values, blocks, prefix):
+    output = torch.empty_like(q)
+    _attend_kernel[(q.size(0),)](q, values, blocks, output, prefix, 32, 256, 512, 4, 32,
+                                 num_warps=4, num_stages=1)
+    return output

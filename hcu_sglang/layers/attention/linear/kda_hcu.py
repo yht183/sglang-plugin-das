@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import torch
@@ -90,6 +91,29 @@ class HcuKDAKernel(LinearAttnKernelBase):
             beta = beta.reshape(1, q.shape[1], -1)
             scale = kwargs.get("beta_scale", 1.0)
             batch = kwargs.get("forward_batch")
+            if (
+                q.shape[-1] == 64 and v.shape[-1] == 128
+                and os.getenv("HCU_K32_PAD_FLASHKDA") == "1"
+                and os.getenv("HCU_K32_BENCHMARK") == "prefill"
+                and not return_intermediate_state and scale == 1.0
+                and batch is not None and batch.forward_mode.is_extend_without_speculative()
+                and batch.batch_size == 1 and q.shape[0] == 1
+                and q.dtype == v.dtype == k.dtype == torch.bfloat16
+                and q.shape == k.shape == g.shape and q.shape[:-1] == v.shape[:-1]
+                and A_log is not None and dt_bias is not None and lower_bound == -5.0
+                and cache_indices is not None and cache_indices.numel() == 1
+                and ssm_states.shape[1:] == (q.shape[2], 128, 64)
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from hcu_sglang.models.kimi_k32_flash.prefill import padded_kda
+
+                out = padded_kda(q, k, v, g, beta, A_log, dt_bias, ssm_states, cache_indices)
+                if not getattr(self, "_logged_k32_flash", False):
+                    import logging
+
+                    logging.getLogger(__name__).info("K3.2 padded FlashKDA prefill q=%s", tuple(q.shape))
+                    self._logged_k32_flash = True
+                return out
             if (
                 self.flash_prefill is not None
                 and not return_intermediate_state
