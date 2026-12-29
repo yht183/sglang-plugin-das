@@ -34,6 +34,13 @@ class KimiK32DeltaAttention(nn.Module):
         self.local_heads = heads // linear_attn_tp_size()
         self.v_dim = v
         self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
+        self.fuse_conv = (
+            fast_prefill() and os.getenv("HCU_K32_FUSE_QKV_CONV", "1") == "1"
+            and os.getenv("HCU_K32_NATIVE_FLASHKDA") == "1"
+            and linear_attn_tp_size() in (4, 8)
+            and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
+                        "gcnArchName", "").startswith("gfx936")
+        )
         self.c_proj = ReplicatedLinear(
             hidden, latent, bias=False, quant_config=quant_config, prefix=f"{prefix}.c_proj"
         )
@@ -92,12 +99,17 @@ class KimiK32DeltaAttention(nn.Module):
             latent = self.latent_norm(self.latent_act(self.c_proj(x)[0]))
             q, k, v = self.q_proj(latent)[0], self.k_proj(latent)[0], self.v_proj(x)[0]
             gate = None
-        mixed = torch.cat((q, k, v), dim=-1)
         forget = self.f_b_proj(self.f_a_proj(latent)[0])[0]
         beta = self.b_proj(latent)[0].unsqueeze(0)
         if gate is None:
             gate = self.g_proj(latent)[0]
         gate = gate.view(1, x.size(0), self.local_heads, self.v_dim)
-        y = self.attn(batch, mixed_qkv=mixed, a=forget, b=beta)
+        y = None
+        if self.fuse_conv and x.size(0) >= 1024:
+            from .conv import conv_prefill
+
+            y = conv_prefill(self.attn, batch, q, k, v, forget, beta)
+        if y is None:
+            y = self.attn(batch, mixed_qkv=torch.cat((q, k, v), dim=-1), a=forget, b=beta)
         hidden = self.o_norm(y, gate).squeeze(0).flatten(1)
         return self.o_proj(hidden, skip_all_reduce=skip_all_reduce)[0]

@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import torch
 
+from hcu_sglang.models.kimi_k32_flash.conv import convolve
 from hcu_sglang.models.kimi_k32_flash.prefill import add_residual, mix, reduce_and_mix
 from hcu_sglang.models.kimi_k32_flash.routing import capture_routing, select_random, wrap_align
 
@@ -12,6 +13,44 @@ from hcu_sglang.models.kimi_k32_flash.routing import capture_routing, select_ran
 class K32RoutingTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1234)
+
+    def test_conv_prefill(self):
+        from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
+
+        for width in (512, 1024):
+            widths = (width, width, width * 2)
+            weight = torch.randn((4 * width, 4), device="cuda")
+            cache = torch.randn((4, 3, 4 * width), device="cuda", dtype=torch.bfloat16)
+            reference = cache.clone()
+            for n, slot, prefix in ((1024, 1, 0), (2051, 1, 1024), (4000, 3, 0), (8013, 3, 4000)):
+                idx = torch.tensor([slot], device="cuda", dtype=torch.int32)
+                start = torch.tensor([prefix], device="cuda", dtype=torch.int32)
+                offsets = torch.tensor([0, n], device="cuda", dtype=torch.int32)
+                xs = [torch.randn((n, d), device="cuda", dtype=torch.bfloat16) for d in widths]
+                actual = convolve(*xs, weight, cache, idx, start)
+                states = reference.transpose(1, 2).split(widths, dim=1)
+                for x, w, state, y in zip(xs, weight.split(widths), states, actual):
+                    expected = causal_conv1d_fn(
+                        x.t(), w, activation="silu", conv_states=state, cache_indices=idx,
+                        query_start_loc=offsets, has_initial_state=start > 0, seq_lens_cpu=[n],
+                    ).t()
+                    self.assertTrue(torch.equal(y, expected))
+                self.assertTrue(torch.equal(cache, reference))
+
+    def test_conv_guards(self):
+        q = torch.randn((1024, 512), device="cuda", dtype=torch.bfloat16)
+        v = torch.cat((q, q), dim=-1)
+        w = torch.randn((2048, 4), device="cuda")
+        cache = torch.randn((3, 3, 2048), device="cuda", dtype=torch.bfloat16)
+        idx = torch.tensor([1], device="cuda")
+        args = [q, q, v, w, cache, idx, idx]
+        previous = cache.clone()
+        for pos, value in ((0, q[:80]), (1, q.float()), (2, v[:, ::2]), (3, w[:, :3]),
+                           (4, cache.transpose(1, 2)), (5, idx.expand(2)), (6, None)):
+            changed = args.copy()
+            changed[pos] = value
+            self.assertIsNone(convolve(*changed))
+        self.assertTrue(torch.equal(cache, previous))
 
     def test_reduce_and_mix(self):
         def rand(*dims):
