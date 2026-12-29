@@ -29,12 +29,18 @@ from .weights import load_checkpoint
 def _validate_runtime():
     parallel = get_parallel()
     if any(size != 1 for size in (
-        parallel.attn_cp_size, parallel.attn_dcp_size, parallel.attn_dp_size, parallel.moe_dp_size,
+        parallel.attn_cp_size, parallel.attn_dcp_size, parallel.moe_dp_size,
     )):
         raise ValueError("K3.2 requires a common token layout for attention and MoE")
-    if parallel.pp_size > 1 or parallel.moe_ep_size > 1:
+    if parallel.attn_dp_size > 1:
+        if (parallel.attn_dp_size != 2 or parallel.tp_size not in (4, 8)
+                or parallel.pp_size != 1 or not parallel.enable_dp_lm_head):
+            raise ValueError("K3.2 DP prefill requires two attention groups and a DP language head")
+        if os.getenv("HCU_K32_PIPELINE_KDA") == "1":
+            raise ValueError("K3.2 attention DP requires whole KDA reductions")
+    if parallel.pp_size > 1 or parallel.moe_ep_size > 1 or parallel.attn_dp_size > 1:
         if not fast_prefill() or os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
-            raise ValueError("K3.2 PP and EP require AITER fast benchmark prefill")
+            raise ValueError("K3.2 PP, DP and EP require AITER fast benchmark prefill")
         if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4)
                                     or parallel.moe_ep_size != 1):
             raise ValueError("K3.2 pipeline prefill requires PP2 with TP2 or TP4 and EP1")
@@ -151,6 +157,7 @@ class DecoderLayer(nn.Module):
         self.self_attn = attention(config, index, quant_config, f"{prefix}.self_attn")
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
         self.moe_graph = None
+        self.dp_attention = get_parallel().attn_dp_size > 1
         self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
         self.fuse_mix = (
             fast_prefill() and self.block_sparse_moe.reuse_quant
@@ -173,7 +180,21 @@ class DecoderLayer(nn.Module):
         self.mlp_res_proj = nn.Linear(h, 1, bias=False)
         self.post_attention_layernorm = RMSNorm(h, eps=self.eps)
 
+    def _dp_moe(self, x, residual, batch):
+        from sglang.srt.layers.dp_attention import (
+            dp_gather_replicate, dp_scatter, get_global_dp_buffer,
+        )
+
+        gathered = get_global_dp_buffer(get_parallel().tp_group)
+        dp_gather_replicate(gathered, x, batch)
+        combined = self.block_sparse_moe(gathered, prefill=True)
+        local = torch.empty_like(x)
+        dp_scatter(local, combined, batch)
+        return residual + local
+
     def forward(self, x, blocks, batch):
+        if self.dp_attention and x.size(0) == 0:
+            return self._dp_moe(x, x, batch)
         prefill = batch.forward_mode.is_extend_without_speculative()
         moe = self.block_sparse_moe
         group = moe.shared_group
@@ -214,7 +235,7 @@ class DecoderLayer(nn.Module):
                 x = y
             else:
                 x = x + y
-            if (fuse and group is not None and blocks
+            if (fuse and not self.dp_attention and group is not None and blocks
                     and can_share_quant(x, moe.shared_experts.gate_up_proj, moe.routed_expert_down_proj)):
                 moe_input, moe_codes = mix_quant(
                     x, blocks, self.mlp_res_norm.weight, self.mlp_res_proj.weight,
@@ -224,6 +245,8 @@ class DecoderLayer(nn.Module):
                 moe_input = _mix(
                     x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
                 )
+        if self.dp_attention:
+            return self._dp_moe(moe_input, x, batch)
         if self.fuse_residual and prefill and x.size(0) >= 1024:
             if self.moe_graph is not None and batch.batch_size == 1 and x.size(0) == 4000:
                 return self.moe_graph(self.block_sparse_moe, moe_input, x)
@@ -247,7 +270,9 @@ class TextBody(nn.Module):
         else:
             self.start_layer, self.end_layer = 0, config.num_hidden_layers
         if self.pp_group.is_first_rank:
-            self.embed_tokens = VocabParallelEmbedding(config.vocab_size, h)
+            self.embed_tokens = VocabParallelEmbedding(
+                config.vocab_size, h, use_attn_tp_group=get_parallel().attn_dp_size > 1,
+            )
         else:
             self.embed_tokens = nn.Identity()
         self.layers = nn.ModuleList(
@@ -261,7 +286,8 @@ class TextBody(nn.Module):
         self.capture = ()
         self.seen_prefills = set()
         self.prefill_graph = None
-        if fast_prefill() and self.pp_group.world_size == 1 and os.getenv("HCU_K32_PREFILL_GRAPH") == "1":
+        if (fast_prefill() and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1
+                and os.getenv("HCU_K32_PREFILL_GRAPH") == "1"):
             from .prefill_graph import ShortPrefillGraph
 
             self.prefill_graph = ShortPrefillGraph()
@@ -276,6 +302,7 @@ class TextBody(nn.Module):
             for index in range(self.start_layer, self.end_layer):
                 self.layers[index].block_sparse_moe.shared_group = group
             if (os.getenv("HCU_K32_MOE_GRAPH") == "1" and get_parallel().tp_size == 8
+                    and get_parallel().attn_dp_size == 1
                     and self.layers[0].fuse_residual and self.layers[0].block_sparse_moe.hip_routing):
                 from .prefill_graph import MoEPrefillGraph
 
@@ -311,7 +338,7 @@ class TextBody(nn.Module):
                     )
                     self.seen_prefills.add(shape)
         aux = []
-        with k32_prefill(forward_batch.forward_mode.is_extend_without_speculative()):
+        with k32_prefill(get_parallel().attn_dp_size > 1 or forward_batch.forward_mode.is_extend_without_speculative()):
             for index in range(self.start_layer, self.end_layer):
                 x = self.layers[index](x, blocks, forward_batch)
                 if index in self.capture:
@@ -336,8 +363,12 @@ class TextLM(KimiK3LinearForCausalLM):
         self.model = TextBody(config, quant_config)
         self.start_layer, self.end_layer = self.model.start_layer, self.model.end_layer
         self.pp_group = get_parallel().pp_group
-        self.lm_head = (ParallelLMHead(config.vocab_size, config.hidden_size)
-                        if self.pp_group.is_last_rank else nn.Identity())
+        if self.pp_group.is_last_rank:
+            self.lm_head = ParallelLMHead(
+                config.vocab_size, config.hidden_size, use_attn_tp_group=get_parallel().enable_dp_lm_head,
+            )
+        else:
+            self.lm_head = nn.Identity()
         self.logits_processor = LogitsProcessor(config=config)
         self.capture_aux_hidden_states = False
 

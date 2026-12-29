@@ -239,7 +239,7 @@ class KimiK32MoBA(nn.Module):
         values = _nvfp4_values(k)
         router.layer(self.attn.layer_id).store(self.attn, KVWriteLoc.for_batch(batch), k, values)
         total = x.size(0)
-        group = get_parallel().tp_group
+        group = get_parallel().attn_tp_group
         lo, hi, stride = query_slice(total, group.rank_in_group, group.world_size)
         local = x[lo:hi]
         q = self._rotate(self._query(local))

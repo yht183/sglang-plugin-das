@@ -118,6 +118,8 @@ _BUILTIN_RECIPES = {
                     "match_any": [
                         {"tp_size": ["4", "8"], "ep_size": ["1", "2"], "pp_size": "1",
                          "attn_dp_size": "1"},
+                        {"tp_size": ["4", "8"], "ep_size": ["1", "2"], "pp_size": "1",
+                         "attn_dp_size": "2", "argv_contains": "--enable-dp-lm-head"},
                         {"tp_size": ["2", "4"], "ep_size": "1", "pp_size": "2",
                          "attn_dp_size": "1"},
                     ],

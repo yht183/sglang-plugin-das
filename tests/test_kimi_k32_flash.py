@@ -198,6 +198,10 @@ class KimiK32MetadataTests(unittest.TestCase):
         for topology, expected in (
             ("--tp 4 --ep 2", True), ("--tp 8 --ep 2", True),
             ("--tp 2 --pp 2", True), ("--tp 4 --pp 2", True),
+            ("--tp 8 --ep 2 --attn-dp-size 2 --enable-dp-lm-head", True),
+            ("--tp 4 --ep 2 --attention-data-parallel-size 2 --enable-dp-lm-head", True),
+            ("--tp 4 --ep 2 --attn-dp-size 2", False),
+            ("--tp 4 --pp 2 --attn-dp-size 2 --enable-dp-lm-head", False),
             ("--tp 2", False), ("--tp 4 --ep 2 --pp 2", False),
             ("--tp 4 --pp 4", False), ("--tp 8 --ep 8", False),
         ):

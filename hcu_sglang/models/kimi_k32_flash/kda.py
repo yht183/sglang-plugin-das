@@ -17,7 +17,7 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
-from sglang.srt.runtime_context import linear_attn_parallel_group, linear_attn_tp_size
+from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group, linear_attn_tp_size
 
 from .serving import fast_prefill
 
@@ -85,6 +85,7 @@ class KimiK32DeltaAttention(nn.Module):
         self.o_norm = FusedRMSNormGated(v, activation="sigmoid", dtype=torch.float32)
         self.o_proj = RowParallelLinear(
             heads * v, hidden, bias=False, quant_config=quant_config,
+            use_dp_attention_reduce=get_parallel().attn_dp_size > 1,
             parallel_group=group, prefix=f"{prefix}.o_proj",
         )
 
