@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -13,6 +15,8 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabPara
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration, KimiK3LinearForCausalLM, KimiK3MoE
 from sglang.srt.models.kimi_k3_vl import KimiK3MultiModalProjector, KimiK3VisionTower
 from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
+
+from hcu_sglang.layers.quantization.aiter_act_quant import k32_prefill
 
 from . import AUX_LAYERS, validate_spec
 from .kda import KimiK32DeltaAttention
@@ -61,12 +65,36 @@ class KimiK32MoE(KimiK3MoE):
         super().__init__(config, quant_config=quant_config, prefix=prefix, layer_idx=layer_id)
         self.k = config.num_experts_per_token
         self.benchmark = benchmark_mode()
+        self.bf16_router = os.getenv("HCU_K32_BF16_ROUTER", "0") == "1"
+        self.shared_group = None
+        self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
         self.generator = None
         if self._ep_a2a or self._shared_experts_tp1 or self.routed_scaling_factor != 1:
             raise ValueError("K3.2 expects TP-sharded experts and unit routing scale")
 
-    def forward(self, x):
-        logits = F.linear(x.float(), self.gate.weight.float())
+    def forward(self, x, *, prefill=False):
+        large = prefill and x.size(0) >= 1024
+        work = None
+        codes = None
+        if large and self.shared_group is not None:
+            ffn = self.shared_experts
+            if self.reuse_quant:
+                from .prefill import shared_quant
+
+                codes = shared_quant(x, ffn.gate_up_proj, self.routed_expert_down_proj)
+            if codes is None:
+                shared = ffn(x)
+            else:
+                gate = ffn.gate_up_proj
+                up = gate.quant_method.apply(gate, x, input_quant_args=codes)
+                shared = ffn.down_proj(ffn.act_fn(up))[0]
+            work = torch.distributed.all_reduce(
+                shared, group=self.shared_group, async_op=True
+            )
+        if large and self.bf16_router and x.dtype == self.gate.weight.dtype == torch.bfloat16:
+            logits = torch.mm(x, self.gate.weight.t(), out_dtype=torch.float32)
+        else:
+            logits = F.linear(x.float(), self.gate.weight.float())
         scores = logits.sigmoid()
         ranking = scores + self.gate.e_score_correction_bias
         if self.benchmark:
@@ -77,11 +105,17 @@ class KimiK32MoE(KimiK3MoE):
         selected = scores.gather(1, ids)
         weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-20)
         routing = StandardTopKOutput(weights, ids.int(), logits)
-        latent = self.routed_expert_down_proj(x)[0]
-        routed = self._reduce_latent(self.experts(latent, routing))
-        shared = self.shared_experts(x)
-        if self.tp_size > 1:
-            shared = self._reduce_shared(shared)
+        proj = self.routed_expert_down_proj
+        latent = (proj(x)[0] if codes is None
+                  else proj.quant_method.apply(proj, x, input_quant_args=codes))
+        partial = self.experts(latent, routing)
+        if work is not None:
+            work.wait()
+        routed = self._reduce_latent(partial)
+        if work is None:
+            shared = self.shared_experts(x)
+            if self.tp_size > 1:
+                shared = self._reduce_shared(shared)
         return shared + self.routed_expert_up_proj(routed)[0]
 
 
@@ -116,7 +150,9 @@ class DecoderLayer(nn.Module):
         moe_input = _mix(
             x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
         )
-        return x + self.block_sparse_moe(moe_input)
+        return x + self.block_sparse_moe(
+            moe_input, prefill=batch.forward_mode.is_extend_without_speculative()
+        )
 
 
 class TextBody(nn.Module):
@@ -135,8 +171,28 @@ class TextBody(nn.Module):
         self.norm = RMSNorm(h, eps=self.eps)
         self.capture = ()
         self.seen_prefills = set()
+        self.prefill_graph = None
+        if fast_prefill() and os.getenv("HCU_K32_PREFILL_GRAPH") == "1":
+            from .prefill_graph import ShortPrefillGraph
+
+            self.prefill_graph = ShortPrefillGraph()
+        if os.getenv("HCU_K32_OVERLAP_SHARED") == "1" and get_parallel().tp_size in (4, 8):
+            dist = torch.distributed
+            options = dist.ProcessGroupNCCL.Options()
+            options.is_high_priority_stream = True
+            group = dist.new_group(
+                ranks=dist.get_process_group_ranks(get_parallel().tp_group.device_group),
+                backend="nccl", pg_options=options, use_local_synchronization=True,
+            )
+            for layer in self.layers:
+                layer.block_sparse_moe.shared_group = group
 
     def forward(self, input_ids, positions, forward_batch, embeds=None, pp_proxy_tensors=None):
+        if self.prefill_graph is not None and not self.capture and pp_proxy_tensors is None:
+            return self.prefill_graph(self, input_ids, positions, forward_batch, embeds)
+        return self._forward_layers(input_ids, positions, forward_batch, embeds)
+
+    def _forward_layers(self, input_ids, positions, forward_batch, embeds):
         x = self.embed_tokens(input_ids) if embeds is None else embeds
         if benchmark_mode() == "prefill" and forward_batch.forward_mode.is_extend_without_speculative():
             widths = forward_batch.extend_seq_lens_cpu
@@ -153,10 +209,11 @@ class TextBody(nn.Module):
                     )
                     self.seen_prefills.add(shape)
         blocks, aux = [], []
-        for index, layer in enumerate(self.layers):
-            x = layer(x, blocks, forward_batch)
-            if index in self.capture:
-                aux.append(x)
+        with k32_prefill(forward_batch.forward_mode.is_extend_without_speculative()):
+            for index, layer in enumerate(self.layers):
+                x = layer(x, blocks, forward_batch)
+                if index in self.capture:
+                    aux.append(x)
         x = _mix(x, blocks, self.output_attn_res_norm, self.output_attn_res_proj, self.eps)
         if not self.capture:
             return self.norm(x)

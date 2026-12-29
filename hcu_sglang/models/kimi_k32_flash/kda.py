@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 from torch import nn
 
@@ -17,6 +19,8 @@ from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.runtime_context import linear_attn_parallel_group, linear_attn_tp_size
 
+from .serving import fast_prefill
+
 
 class KimiK32DeltaAttention(nn.Module):
     def __init__(self, config, layer_id, quant_config, prefix):
@@ -29,6 +33,7 @@ class KimiK32DeltaAttention(nn.Module):
             raise ValueError("K3.2 requires whole KDA heads per TP rank")
         self.local_heads = heads // linear_attn_tp_size()
         self.v_dim = v
+        self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
         self.c_proj = ReplicatedLinear(
             hidden, latent, bias=False, quant_config=quant_config, prefix=f"{prefix}.c_proj"
         )
@@ -77,12 +82,21 @@ class KimiK32DeltaAttention(nn.Module):
         )
 
     def forward(self, x, batch):
-        latent = self.latent_norm(self.latent_act(self.c_proj(x)[0]))
-        mixed = torch.cat(
-            (self.q_proj(latent)[0], self.k_proj(latent)[0], self.v_proj(x)[0]), dim=-1
-        )
+        if self.reuse_quant and x.size(0) >= 1024 and batch.forward_mode.is_extend_without_speculative():
+            from .prefill import project_with_shared_quant
+
+            c, v = project_with_shared_quant(x, self.c_proj, self.v_proj)
+            latent = self.latent_norm(self.latent_act(c))
+            q, k, gate = project_with_shared_quant(latent, self.q_proj, self.k_proj, self.g_proj)
+        else:
+            latent = self.latent_norm(self.latent_act(self.c_proj(x)[0]))
+            q, k, v = self.q_proj(latent)[0], self.k_proj(latent)[0], self.v_proj(x)[0]
+            gate = None
+        mixed = torch.cat((q, k, v), dim=-1)
         forget = self.f_b_proj(self.f_a_proj(latent)[0])[0]
         beta = self.b_proj(latent)[0].unsqueeze(0)
-        gate = self.g_proj(latent)[0].view(1, x.size(0), self.local_heads, self.v_dim)
+        if gate is None:
+            gate = self.g_proj(latent)[0]
+        gate = gate.view(1, x.size(0), self.local_heads, self.v_dim)
         y = self.attn(batch, mixed_qkv=mixed, a=forget, b=beta)
         return self.o_proj(self.o_norm(y, gate).squeeze(0).flatten(1))[0]

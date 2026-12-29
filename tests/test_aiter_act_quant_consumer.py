@@ -61,12 +61,50 @@ class ConsumerTests(unittest.TestCase):
                      _hcu_fuse=fuse, invoke_fused_moe_kernel_marlin=consume,
                      moe_c_silu_and_mul=lambda *a: calls.append(('silu',)),
                      fallback_activation=lambda *a: calls.append(('fallback',)))
-        transform = TARGET._FuseActivation()
+        transform = TARGET._FuseActivation(humming=kwargs.pop('humming', False))
         tree = transform.visit(ast.parse(CORE))
         self.assertEqual((transform.activations, transform.consumers), (1, 1))
         exec(compile(ast.fix_missing_locations(tree), '<consumer>', 'exec'), scope)
         scope['core'](sizes, **dict(dict(dtype='bf16'), **kwargs))
         return calls
+
+    def test_humming_gate_up_and_partial_chunk(self):
+        for width in (512, 1024):
+            calls = self.run_core([32768, 80, 1], N=width, humming=True, triton_quant=False)
+            self.assertEqual([c[:3] for c in calls],
+                             [('fused', 'bf16', 'int8'), ('gemm2', True, True)] * 3)
+        for options in (dict(N=1280), dict(dtype="fp16"), dict(curr_a2_scale=object()),
+                        dict(block_shape=[128, 128]), dict(activation="situ"),
+                        dict(is_gated=False), dict(gemm1_limit=6.0), dict(use_int8_w4a8=False)):
+            calls = self.run_core([4096], humming=True, **dict(dict(N=512), **options))
+            self.assertNotIn('fused', [c[0] for c in calls])
+            self.assertEqual(calls[-1][:3], ('gemm2', False, False))
+
+    def test_model_and_mode_isolation(self):
+        def baseline(x):
+            return x
+        def entry(**overrides):
+            params = dict(experts=576, topk=16, n=512, k=2048, ep=1, activation="silu")
+            return TARGET.select_aiter_entry(baseline, **dict(params, **overrides))
+        with patch.dict("os.environ", HCU_K32_HUMMING="1"), patch.object(
+            TARGET, "build_aiter_act_quant", return_value="private"
+        ) as build:
+            self.assertIs(entry(), baseline)
+            with self.assertRaisesRegex(RuntimeError, "test"):
+                with TARGET.k32_prefill(True):
+                    self.assertEqual(entry(), "private")
+                    self.assertEqual(entry(n=1024), "private")
+                    build.assert_called_with(baseline, humming=True)
+                    for args in (dict(experts=128), dict(topk=8), dict(n=1280),
+                                 dict(k=4096), dict(ep=2), dict(activation="situ")):
+                        self.assertIs(entry(**args), baseline)
+                    with TARGET.k32_prefill(False):
+                        self.assertIs(entry(), baseline)
+                    self.assertEqual(entry(), "private")
+                    raise RuntimeError("test")
+            self.assertIs(entry(), baseline)
+        with patch.dict("os.environ", HCU_K32_HUMMING="0"), TARGET.k32_prefill(True):
+            self.assertIs(entry(), baseline)
 
     def test_down_projection_consumes_fused_codes_and_scales(self):
         calls = self.run_core([16384, 128])

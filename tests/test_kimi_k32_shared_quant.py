@@ -1,0 +1,53 @@
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+class QuantMethod:
+    def apply(self, layer, x, *, input_quant_args):
+        return layer, input_quant_args
+
+
+class TestSharedQuant(unittest.TestCase):
+    def setUp(self):
+        path = Path(__file__).resolve().parents[1] / "hcu_sglang/models/kimi_k32_flash/prefill.py"
+        spec = importlib.util.spec_from_file_location("k32_prefill", path)
+        self.target = importlib.util.module_from_spec(spec)
+        tl = SimpleNamespace(constexpr=object())
+        self.codes = Mock(return_value=(object(), object()))
+        modules = patch.dict("sys.modules", {
+            "torch": SimpleNamespace(bfloat16="bf16"),
+            "triton": SimpleNamespace(jit=lambda fn: fn, language=tl),
+            "triton.language": tl,
+            "hcu_sglang.layers.quantization.slimquant_w4a8": SimpleNamespace(
+                SlimQuantW4A8Int8LinearMethod=QuantMethod,
+                per_token_quant_int8=self.codes,
+            ),
+        })
+        modules.start()
+        self.addCleanup(modules.stop)
+        spec.loader.exec_module(self.target)
+        self.x = SimpleNamespace(ndim=2, dtype="bf16", is_contiguous=lambda: True, size=lambda i: 960)
+        self.layers = [Mock(quant_method=QuantMethod(), bias=None,
+                            weight=SimpleNamespace(size=lambda i: 960), return_value=(i, None))
+                       for i in range(3)]
+
+    def test_codes_and_scale_reused_only_within_one_call(self):
+        for n in [2, 3]:
+            args = self.layers[:n]
+            self.codes.return_value = (object(), object())
+            results = self.target.project_with_shared_quant(self.x, *args)
+            self.assertEqual(results, tuple((p, self.codes.return_value) for p in args))
+        self.assertEqual(self.codes.call_count, 2)
+
+    def test_fallback_preserves_every_layer(self):
+        for obj, values in [
+            (self.x, dict(dtype="fp16")), (self.x, dict(is_contiguous=lambda: False)),
+            (self.layers[-1], dict(bias=object())), (self.layers[1], dict(quant_method=object())),
+            (self.layers[0], dict(weight=SimpleNamespace(size=lambda i: 512))),
+        ]:
+            with patch.dict(vars(obj), values):
+                self.assertEqual(self.target.project_with_shared_quant(self.x, *self.layers), (0, 1, 2))
+        self.codes.assert_not_called()

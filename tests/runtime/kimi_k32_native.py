@@ -28,7 +28,7 @@ def args_for(lengths, device, state_dtype=torch.float32):
 
 
 class K32NativeTest(unittest.TestCase):
-    @patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="1", HCU_K32_PAD_FLASHKDA="0")
+    @patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="1")
     def test_fallback(self):
         kernel = kda_hcu.HcuKDAKernel()
         args = args_for([17, 65], "cpu")
@@ -56,7 +56,7 @@ class K32NativeTest(unittest.TestCase):
                 args = args_for(lengths, "cuda", dtype)
                 ref = {k: v.clone() if torch.is_tensor(v) else v for k, v in args.items()}
                 idle = args["ssm_states"][[0, 2]].clone()
-                with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="0", HCU_K32_PAD_FLASHKDA="0"):
+                with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="0"):
                     expected = kda_hcu.HcuKDAKernel().extend(**ref)
                 kernel = kda_hcu.HcuKDAKernel()
                 with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="1"):

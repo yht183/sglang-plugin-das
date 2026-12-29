@@ -1,4 +1,6 @@
 import ast
+from contextlib import contextmanager
+from contextvars import ContextVar
 import functools
 import hashlib
 import inspect
@@ -59,8 +61,44 @@ def _private_entry(original, namespace):
     return _private_entry(original.__closure__[children[0]].cell_contents, namespace)
 
 
+_k32_prefill = ContextVar("hcu_k32_prefill", default=False)
+
+
+@contextmanager
+def k32_prefill(enabled):
+    token = _k32_prefill.set(enabled and os.getenv("HCU_K32_HUMMING", "1") == "1")
+    try:
+        yield
+    finally:
+        _k32_prefill.reset(token)
+
+
+def select_aiter_entry(original, *, experts, topk, n, k, ep, activation):
+    if (_k32_prefill.get() and experts == 576 and topk == 16 and n in (512, 1024)
+            and k == 2048 and ep == 1 and activation == "silu"):
+        return build_aiter_act_quant(getattr(original, "_hcu_unfused", original), humming=True)
+    return original
+
+
+def _humming_silu_mul_int8(x, *, dtype):
+    import torch
+    from humming.jit.hip import launch
+
+    rows, channels = x.shape
+    width = channels // 2
+    if (dtype != torch.int8 or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or channels not in (512, 1024) or not 0 < rows < 2**31):
+        raise ValueError("Invalid K3.2 Flash gate/up layout for Humming")
+    codes = torch.empty((rows, width), device=x.device, dtype=dtype)
+    scales = torch.empty((rows, 1), device=x.device, dtype=torch.float32)
+    launch("silu_quant", "humming_silu_mul_token_i8", "ppppqiiifiiiii", x.device,
+           x, codes, scales, None, rows, 1, rows, width, 0.0, 0, 0, 0, 0, 0)
+    return codes, scales
+
+
 class _FuseActivation(ast.NodeTransformer):
-    def __init__(self):
+    def __init__(self, *, humming=False):
+        self.humming = humming
         self.activations = 0
         self.consumers = 0
 
@@ -70,11 +108,13 @@ class _FuseActivation(ast.NodeTransformer):
                 and isinstance(node.body[0].value.func, ast.Name)
                 and node.body[0].value.func.id == "moe_c_silu_and_mul"):
             self.activations += 1
+            eligible = (
+                "tokens_in_chunk > 0 and N in (512, 1024)" if self.humming
+                else "tokens_in_chunk >= 128 and N == 1280 and _hcu_use_triton_quant(intermediate_cache2)"
+            )
             replacement = ast.parse(
                 "if (use_int8_w4a8 and block_shape is None and curr_a2_scale is None "
-                "and tokens_in_chunk >= 128 and intermediate_cache1.dtype == torch.bfloat16 "
-                "and N == 1280 "
-                "and _hcu_use_triton_quant(intermediate_cache2)):\n"
+                f"and intermediate_cache1.dtype == torch.bfloat16 and {eligible}):\n"
                 "    _hcu_q, _hcu_scale = _hcu_fuse(intermediate_cache1.view(-1, N), dtype=torch.int8)\n"
                 "else:\n"
                 "    pass\n"
@@ -134,20 +174,33 @@ def lazy_aiter_act_quant(original):
             return original(hidden_states, *args, **kwargs)
         return build_aiter_act_quant(original)(hidden_states, *args, **kwargs)
 
+    result._hcu_unfused = original
     return result
 
 
 @functools.lru_cache(maxsize=None)
-def build_aiter_act_quant(original):
+def build_aiter_act_quant(original, *, humming=False):
     from aiter import fused_moe_c
-    from hcu_sglang.layers.quantization.aiter_act_quant_kernel import silu_mul_int8
-
     namespace = dict(vars(fused_moe_c))
-    namespace["_hcu_fuse"] = silu_mul_int8
-    namespace["_hcu_use_triton_quant"] = _use_triton_quant
+    if humming:
+        try:
+            from humming.jit import hip
+        except ModuleNotFoundError as exc:
+            if exc.name != "humming":
+                raise
+            logger.warning("Install humming-das for fused K3.2 prefill. Using AITER activation and quantization.")
+            return original
+        if not callable(getattr(hip, "launch", None)):
+            raise RuntimeError("K3.2 Flash requires humming-das HIP launch support")
+        namespace["_hcu_fuse"] = _humming_silu_mul_int8
+    else:
+        from hcu_sglang.layers.quantization.aiter_act_quant_kernel import silu_mul_int8
+
+        namespace["_hcu_fuse"] = silu_mul_int8
+        namespace["_hcu_use_triton_quant"] = _use_triton_quant
     core = fused_moe_c.fused_experts_impl_marlin
     tree = _syntax(core)
-    transform = _FuseActivation()
+    transform = _FuseActivation(humming=humming)
     tree = transform.visit(tree)
     if (transform.activations, transform.consumers) != (1, 1):
         raise RuntimeError("AITER activation fusion producer/consumer contract changed")
@@ -168,9 +221,12 @@ def build_aiter_act_quant(original):
     def result(hidden_states, *args, **kwargs):
         import torch
 
-        if hidden_states.shape[0] < 128 or torch.compiler.is_compiling():
+        if (not humming and hidden_states.shape[0] < 128) or torch.compiler.is_compiling():
             return original(hidden_states, *args, **kwargs)
         return private(hidden_states, *args, **kwargs)
 
-    logger.info("W4A8 AITER/moe_c activation INT8 fusion enabled for BF16 width 640 with Triton quantization")
+    if humming:
+        logger.info("K3.2 Flash prefill enabled AITER W4A8 with Humming SiLU INT8 fusion")
+    else:
+        logger.info("W4A8 AITER/moe_c activation INT8 fusion enabled for BF16 width 640 with Triton quantization")
     return result

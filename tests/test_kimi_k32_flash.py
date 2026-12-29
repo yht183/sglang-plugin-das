@@ -100,6 +100,9 @@ class KimiK32MetadataTests(unittest.TestCase):
 
     def test_prefill_recipe(self):
         recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
+        self.assertEqual(recipe["env"]["HCU_K32_NATIVE_FLASHKDA"], "1")
+        self.assertEqual(recipe["match"]["tp_size"], ["4", "8"])
         self.assertIn("gfx936", recipe["hcu_archs"])
         args = recipes.parse_launch_args(
             "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton".split()

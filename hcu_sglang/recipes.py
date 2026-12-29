@@ -122,7 +122,7 @@ _BUILTIN_RECIPES = {
             "num_hidden_layers": 45,
             "dtype": "bfloat16",
             "quantization": "slimquant_w4a8_marlin",
-            "tp_size": "8",
+            "tp_size": ["4", "8"],
             "ep_size": "1",
             "pp_size": "1",
             "moe_runner_backend": "auto",
@@ -130,7 +130,8 @@ _BUILTIN_RECIPES = {
         },
         "env": {
             "SGLANG_USE_INT4_W4A8": "1",
-            "SGLANG_W4A8_TPMOE_BACKEND": "triton",
+            "SGLANG_W4A8_TPMOE_BACKEND": "aiter",
+            "HCU_K32_NATIVE_FLASHKDA": "1",
         },
     },
     "kimi-k3-w4a8.yaml": {

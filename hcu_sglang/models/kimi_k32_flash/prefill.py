@@ -3,6 +3,26 @@ import triton
 import triton.language as tl
 
 
+def shared_quant(x, *layers):
+    from hcu_sglang.layers.quantization.slimquant_w4a8 import (
+        SlimQuantW4A8Int8LinearMethod, per_token_quant_int8,
+    )
+
+    if (x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or not all(isinstance(layer.quant_method, SlimQuantW4A8Int8LinearMethod)
+                       and layer.bias is None and layer.weight.size(0) == x.size(1)
+                       for layer in layers)):
+        return None
+    return per_token_quant_int8(x)
+
+
+def project_with_shared_quant(x, *layers):
+    codes = shared_quant(x, *layers)
+    if codes is None:
+        return tuple(layer(x)[0] for layer in layers)
+    return tuple(layer.quant_method.apply(layer, x, input_quant_args=codes) for layer in layers)
+
+
 def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets):
     import flash_kda
 
@@ -14,22 +34,6 @@ def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets):
         dt_bias.reshape(-1, 64).float().contiguous(), -5.0, states, states,
         cu_seqlens=cu, state_indices=indices.reshape(-1).int().contiguous(),
     )
-    return out
-
-
-def padded_kda(q, k, v, g, beta, a_log, dt_bias, states, indices):
-    import flash_kda
-    from torch.nn.functional import pad
-
-    slot = indices.view(-1).long()
-    state = pad(states.index_select(0, slot), (0, 64))
-    out = torch.empty_like(v, memory_format=torch.contiguous_format)
-    flash_kda.fwd(
-        pad(q, (0, 64)), pad(k, (0, 64)), v.contiguous(), pad(g.to(q.dtype), (0, 64)),
-        beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.float().contiguous(),
-        pad(dt_bias.view(-1, 64).float(), (0, 64)), -5.0, state, state, enable_cp=False,
-    )
-    states.index_copy_(0, slot, state[..., :64])
     return out
 
 

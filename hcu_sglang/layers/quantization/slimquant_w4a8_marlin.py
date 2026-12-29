@@ -2416,7 +2416,12 @@ class SlimQuantW4A8Int8AiterMoEMethod:
             )
             self._logged_aiter_sol = True
 
-        output = aiter_moe(
+        from hcu_sglang.layers.quantization.aiter_act_quant import select_aiter_entry
+
+        entry = select_aiter_entry(
+            aiter_moe, experts=e, topk=topk, n=n1, k=k, ep=ep_size, activation=activation
+        )
+        output = entry(
             x if i_q is None else i_q,
             w1=layer.w13_weight,
             w2=layer.w2_weight,
