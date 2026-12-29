@@ -29,10 +29,17 @@ from .weights import load_checkpoint
 def _validate_runtime():
     parallel = get_parallel()
     if any(size != 1 for size in (
-        parallel.pp_size, parallel.attn_cp_size, parallel.attn_dcp_size,
-        parallel.attn_dp_size, parallel.moe_ep_size, parallel.moe_dp_size,
+        parallel.attn_cp_size, parallel.attn_dcp_size, parallel.attn_dp_size, parallel.moe_dp_size,
     )):
-        raise ValueError("K3.2 eager execution requires plain TP")
+        raise ValueError("K3.2 requires a common token layout for attention and MoE")
+    if parallel.pp_size > 1 or parallel.moe_ep_size > 1:
+        if not fast_prefill() or os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
+            raise ValueError("K3.2 PP and EP require AITER fast benchmark prefill")
+        if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4)
+                                    or parallel.moe_ep_size != 1):
+            raise ValueError("K3.2 pipeline prefill requires PP2 with TP2 or TP4 and EP1")
+        if parallel.moe_ep_size not in (1, 2) or parallel.tp_size not in (2, 4, 8):
+            raise ValueError("K3.2 supports up to two expert groups")
     if get_memory().enable_unified_memory:
         raise ValueError("K3.2 eager MoBA requires a non-unified KV pool")
     if benchmark_mode() == "prefill":
@@ -72,7 +79,7 @@ class KimiK32MoE(KimiK3MoE):
         self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
         self.generator = None
         if self._ep_a2a or self._shared_experts_tp1 or self.routed_scaling_factor != 1:
-            raise ValueError("K3.2 expects TP-sharded experts and unit routing scale")
+            raise ValueError("K3.2 expects collective expert reduction and unit routing scale")
 
     def forward(self, x, *, prefill=False, residual=None, input_quant_args=None):
         large = prefill and x.size(0) >= 1024
@@ -148,7 +155,7 @@ class DecoderLayer(nn.Module):
         self.fuse_mix = (
             fast_prefill() and self.block_sparse_moe.reuse_quant
             and os.getenv("HCU_K32_FUSE_MIX_QUANT", "1") == "1"
-            and get_parallel().tp_size in (4, 8)
+            and get_parallel().tp_size in (2, 4, 8)
             and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                         "gcnArchName", "").startswith("gfx936")
         )
@@ -229,23 +236,36 @@ class TextBody(nn.Module):
         super().__init__()
         h = config.hidden_size
         self.eps = config.rms_norm_eps
-        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, h)
-        self.start_layer = 0
-        self.end_layer = config.num_hidden_layers
+        self.pp_group = get_parallel().pp_group
+        self.block_size = config.attn_res_block_size
+        if self.pp_group.world_size > 1:
+            from sglang.srt.distributed.utils import get_pp_indices
+
+            self.start_layer, self.end_layer = get_pp_indices(
+                config.num_hidden_layers, self.pp_group.rank_in_group, self.pp_group.world_size,
+            )
+        else:
+            self.start_layer, self.end_layer = 0, config.num_hidden_layers
+        if self.pp_group.is_first_rank:
+            self.embed_tokens = VocabParallelEmbedding(config.vocab_size, h)
+        else:
+            self.embed_tokens = nn.Identity()
         self.layers = nn.ModuleList(
-            DecoderLayer(config, i, quant_config) for i in range(self.end_layer)
+            DecoderLayer(config, i, quant_config) if self.start_layer <= i < self.end_layer else nn.Identity()
+            for i in range(config.num_hidden_layers)
         )
-        self.output_attn_res_norm = RMSNorm(h, eps=self.eps)
-        self.output_attn_res_proj = nn.Linear(h, 1, bias=False)
-        self.norm = RMSNorm(h, eps=self.eps)
+        if self.pp_group.is_last_rank:
+            self.output_attn_res_norm = RMSNorm(h, eps=self.eps)
+            self.output_attn_res_proj = nn.Linear(h, 1, bias=False)
+            self.norm = RMSNorm(h, eps=self.eps)
         self.capture = ()
         self.seen_prefills = set()
         self.prefill_graph = None
-        if fast_prefill() and os.getenv("HCU_K32_PREFILL_GRAPH") == "1":
+        if fast_prefill() and self.pp_group.world_size == 1 and os.getenv("HCU_K32_PREFILL_GRAPH") == "1":
             from .prefill_graph import ShortPrefillGraph
 
             self.prefill_graph = ShortPrefillGraph()
-        if os.getenv("HCU_K32_OVERLAP_SHARED") == "1" and get_parallel().tp_size in (4, 8):
+        if os.getenv("HCU_K32_OVERLAP_SHARED") == "1" and get_parallel().tp_size in (2, 4, 8):
             dist = torch.distributed
             options = dist.ProcessGroupNCCL.Options()
             options.is_high_priority_stream = True
@@ -253,8 +273,8 @@ class TextBody(nn.Module):
                 ranks=dist.get_process_group_ranks(get_parallel().tp_group.device_group),
                 backend="nccl", pg_options=options, use_local_synchronization=True,
             )
-            for layer in self.layers:
-                layer.block_sparse_moe.shared_group = group
+            for index in range(self.start_layer, self.end_layer):
+                self.layers[index].block_sparse_moe.shared_group = group
             if (os.getenv("HCU_K32_MOE_GRAPH") == "1" and get_parallel().tp_size == 8
                     and self.layers[0].fuse_residual and self.layers[0].block_sparse_moe.hip_routing):
                 from .prefill_graph import MoEPrefillGraph
@@ -266,10 +286,16 @@ class TextBody(nn.Module):
     def forward(self, input_ids, positions, forward_batch, embeds=None, pp_proxy_tensors=None):
         if self.prefill_graph is not None and not self.capture and pp_proxy_tensors is None:
             return self.prefill_graph(self, input_ids, positions, forward_batch, embeds)
-        return self._forward_layers(input_ids, positions, forward_batch, embeds)
+        return self._forward_layers(input_ids, positions, forward_batch, embeds, pp_proxy_tensors)
 
-    def _forward_layers(self, input_ids, positions, forward_batch, embeds):
-        x = self.embed_tokens(input_ids) if embeds is None else embeds
+    def _forward_layers(self, input_ids, positions, forward_batch, embeds, pp_proxy_tensors=None):
+        if self.pp_group.is_first_rank:
+            x = self.embed_tokens(input_ids) if embeds is None else embeds
+            blocks = []
+        else:
+            x = pp_proxy_tensors["hidden_states"]
+            count = (self.start_layer + self.block_size - 1) // self.block_size
+            blocks = [pp_proxy_tensors[f"attn_res_{i}"] for i in range(count)]
         if benchmark_mode() == "prefill" and forward_batch.forward_mode.is_extend_without_speculative():
             widths = forward_batch.extend_seq_lens_cpu
             if widths is None or sum(widths) != x.size(0):
@@ -284,12 +310,18 @@ class TextBody(nn.Module):
                         *shape, x.size(0), fast_prefill(),
                     )
                     self.seen_prefills.add(shape)
-        blocks, aux = [], []
+        aux = []
         with k32_prefill(forward_batch.forward_mode.is_extend_without_speculative()):
-            for index, layer in enumerate(self.layers):
-                x = layer(x, blocks, forward_batch)
+            for index in range(self.start_layer, self.end_layer):
+                x = self.layers[index](x, blocks, forward_batch)
                 if index in self.capture:
                     aux.append(x)
+        if not self.pp_group.is_last_rank:
+            from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+            tensors = {"hidden_states": x}
+            tensors.update({f"attn_res_{i}": block for i, block in enumerate(blocks)})
+            return PPProxyTensors(tensors)
         x = _mix(x, blocks, self.output_attn_res_norm, self.output_attn_res_proj, self.eps)
         if not self.capture:
             return self.norm(x)
@@ -304,7 +336,8 @@ class TextLM(KimiK3LinearForCausalLM):
         self.model = TextBody(config, quant_config)
         self.start_layer, self.end_layer = self.model.start_layer, self.model.end_layer
         self.pp_group = get_parallel().pp_group
-        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        self.lm_head = (ParallelLMHead(config.vocab_size, config.hidden_size)
+                        if self.pp_group.is_last_rank else nn.Identity())
         self.logits_processor = LogitsProcessor(config=config)
         self.capture_aux_hidden_states = False
 

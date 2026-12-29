@@ -37,7 +37,7 @@ class KimiK32DeltaAttention(nn.Module):
         self.fuse_conv = (
             fast_prefill() and os.getenv("HCU_K32_FUSE_QKV_CONV", "1") == "1"
             and os.getenv("HCU_K32_NATIVE_FLASHKDA") == "1"
-            and linear_attn_tp_size() in (4, 8)
+            and linear_attn_tp_size() in (2, 4, 8)
             and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                         "gcnArchName", "").startswith("gfx936")
         )

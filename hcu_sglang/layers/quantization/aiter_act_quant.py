@@ -74,8 +74,8 @@ def k32_prefill(enabled):
 
 
 def select_aiter_entry(original, *, experts, topk, n, k, ep, activation):
-    if (_k32_prefill.get() and experts == 576 and topk == 16 and n in (512, 1024)
-            and k == 2048 and ep == 1 and activation == "silu"):
+    if (_k32_prefill.get() and (experts, ep) in ((576, 1), (288, 2)) and topk == 16
+            and k == 2048 and n in (512, 1024, 2048) and activation == "silu"):
         return build_aiter_act_quant(getattr(original, "_hcu_unfused", original), humming=True)
     return original
 
@@ -87,7 +87,7 @@ def _humming_silu_mul_int8(x, *, dtype):
     rows, channels = x.shape
     width = channels // 2
     if (dtype != torch.int8 or x.dtype != torch.bfloat16 or not x.is_contiguous()
-            or channels not in (512, 1024) or not 0 < rows < 2**31):
+            or channels not in (512, 1024, 2048) or not 0 < rows < 2**31):
         raise ValueError("Invalid K3.2 Flash gate/up layout for Humming")
     codes = torch.empty((rows, width), device=x.device, dtype=dtype)
     scales = torch.empty((rows, 1), device=x.device, dtype=torch.float32)
@@ -109,7 +109,7 @@ class _FuseActivation(ast.NodeTransformer):
                 and node.body[0].value.func.id == "moe_c_silu_and_mul"):
             self.activations += 1
             eligible = (
-                "tokens_in_chunk > 0 and N in (512, 1024)" if self.humming
+                "tokens_in_chunk > 0 and N in (512, 1024, 2048)" if self.humming
                 else "tokens_in_chunk >= 128 and N == 1280 and _hcu_use_triton_quant(intermediate_cache2)"
             )
             replacement = ast.parse(

@@ -39,11 +39,29 @@ def expected_count(name, experts):
     return 1
 
 
+def stage_owns(name, start, end, total):
+    if name.startswith("language_model.model.layers."):
+        layer = int(name.split(".")[3])
+        if not 0 <= layer < total:
+            raise ValueError(f"Invalid K3.2 layer {layer}")
+        return start <= layer < end
+    if name.startswith("language_model.model.embed_tokens."):
+        return start == 0
+    if name.startswith(("language_model.lm_head.", "language_model.model.norm.",
+                        "language_model.model.output_attn_res_")):
+        return end == total
+    return True
+
+
 def load_checkpoint(module, weights, config, *, draft=False):
     from sglang.srt.model_loader.weight_utils import default_weight_loader
 
     params = dict(module.named_parameters())
     experts = config.num_experts if draft else config.text_config.num_experts
+    body = getattr(getattr(module, "language_model", None), "model", None)
+    partitioned = body is not None and not draft and (
+        body.start_layer != 0 or body.end_layer != config.text_config.num_hidden_layers
+    )
     counts = Counter()
     seen = set()
     for source, value in weights:
@@ -57,6 +75,10 @@ def load_checkpoint(module, weights, config, *, draft=False):
             if config.language_only or config.language_model_only:
                 continue
         elif config.encoder_only and name.startswith("language_model."):
+            continue
+        if partitioned and not stage_owns(
+            name, body.start_layer, body.end_layer, config.text_config.num_hidden_layers
+        ):
             continue
         name, shard, expert = destination(name)
         if name not in params:

@@ -17,7 +17,7 @@ class K32RoutingTests(unittest.TestCase):
     def test_conv_prefill(self):
         from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
 
-        for width in (512, 1024):
+        for width in (512, 1024, 2048):
             widths = (width, width, width * 2)
             weight = torch.randn((4 * width, 4), device="cuda")
             cache = torch.randn((4, 3, 4 * width), device="cuda", dtype=torch.bfloat16)

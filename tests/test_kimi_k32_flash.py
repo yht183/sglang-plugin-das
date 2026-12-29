@@ -13,7 +13,7 @@ from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
 from hcu_sglang.models.kimi_k32_flash.serving import (
     around_admit, benchmark_prefix, benchmark_span, set_effort,
 )
-from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count
+from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count, stage_owns
 
 
 def spec(**changes):
@@ -46,6 +46,21 @@ class KdaPrefillPartsTest(unittest.TestCase):
     def test_boundaries(self):
         sizes = (80, 4000, 7999, 8000, 8001, 16383, 16384, 32000, 32768)
         self.assertEqual([kda_reduce_parts(n) for n in sizes], [1, 1, 1, 2, 2, 2, 3, 3, 3])
+
+
+class PipelineWeightsTests(unittest.TestCase):
+    def test_text_weights_have_one_owner(self):
+        names = ["language_model.model.embed_tokens.weight", "language_model.model.norm.weight",
+                 "language_model.lm_head.weight", "language_model.model.output_attn_res_proj.weight",
+                 "language_model.model.output_attn_res_norm.weight"]
+        names += [f"language_model.model.layers.{i}.self_attn.c_proj.weight" for i in range(45)]
+        for name in names:
+            self.assertNotEqual(stage_owns(name, 0, 22, 45), stage_owns(name, 22, 45, 45))
+        self.assertTrue(stage_owns(names[0], 0, 22, 45))
+        self.assertFalse(stage_owns(names[-1], 0, 22, 45))
+        self.assertTrue(stage_owns(names[5 + 22], 22, 45, 45))
+        with self.assertRaises(ValueError):
+            stage_owns("language_model.model.layers.45.input_layernorm.weight", 0, 22, 45)
 
 
 class ChunkedBenchmarkTests(unittest.TestCase):
@@ -168,7 +183,6 @@ class KimiK32MetadataTests(unittest.TestCase):
         recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
         self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
         self.assertEqual(recipe["env"]["HCU_K32_NATIVE_FLASHKDA"], "1")
-        self.assertEqual(recipe["match"]["tp_size"], ["4", "8"])
         self.assertIn("gfx936", recipe["hcu_archs"])
         args = recipes.parse_launch_args(
             "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton".split()
@@ -177,6 +191,20 @@ class KimiK32MetadataTests(unittest.TestCase):
             with patch.dict("os.environ", HCU_K32_BENCHMARK=mode):
                 facts = recipes.describe_checkpoint(checkpoint(), args)
                 self.assertEqual(recipes._match_rule(recipe["match"], facts, args), mode == "prefill")
+
+    def test_parallel_prefill_recipes(self):
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        options = "--quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
+        for topology, expected in (
+            ("--tp 4 --ep 2", True), ("--tp 8 --ep 2", True),
+            ("--tp 2 --pp 2", True), ("--tp 4 --pp 2", True),
+            ("--tp 2", False), ("--tp 4 --ep 2 --pp 2", False),
+            ("--tp 4 --pp 4", False), ("--tp 8 --ep 8", False),
+        ):
+            args = recipes.parse_launch_args((options + " " + topology).split())
+            with patch.dict("os.environ", HCU_K32_BENCHMARK="prefill"):
+                facts = recipes.describe_checkpoint(checkpoint(), args)
+            self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected, topology)
 
     def test_verify_and_variable_acceptance(self):
         for mode, valid in (("verify", [4] * 4), ("extend", [1, 2, 3, 4]), ("decode", [1] * 4)):

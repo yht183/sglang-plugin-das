@@ -102,6 +102,10 @@ _BUILTIN_RECIPES = {
             "family": "kimi_k32_flash_slimquant_w4a8",
             "match_any": [
                 {
+                    "tp_size": ["4", "8"],
+                    "ep_size": "1",
+                    "pp_size": "1",
+                    "attn_dp_size": "1",
                     "speculative_algorithm": "EAGLE3",
                     "speculative_num_steps": "3",
                     "speculative_eagle_topk": "1",
@@ -111,6 +115,12 @@ _BUILTIN_RECIPES = {
                 },
                 {
                     "k32_benchmark": "prefill",
+                    "match_any": [
+                        {"tp_size": ["4", "8"], "ep_size": ["1", "2"], "pp_size": "1",
+                         "attn_dp_size": "1"},
+                        {"tp_size": ["2", "4"], "ep_size": "1", "pp_size": "2",
+                         "attn_dp_size": "1"},
+                    ],
                     "speculative_algorithm": None,
                     "has_draft_path": False,
                 },
@@ -122,9 +132,6 @@ _BUILTIN_RECIPES = {
             "num_hidden_layers": 45,
             "dtype": "bfloat16",
             "quantization": "slimquant_w4a8_marlin",
-            "tp_size": ["4", "8"],
-            "ep_size": "1",
-            "pp_size": "1",
             "moe_runner_backend": "auto",
             "linear_attn_prefill_backend": "triton",
         },
@@ -351,6 +358,7 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "num_hidden_layers": text.get("num_hidden_layers"),
         "num_experts_per_tok": text.get("num_experts_per_tok"),
         "tp_size": args.get("tp_size", "1"),
+        "attn_dp_size": args.get("attn_dp_size", "1"),
         "ep_size": args.get("ep_size", "1"),
         "pp_size": args.get("pp_size", "1"),
         "moe_runner_backend": args.get("moe_runner_backend", "auto"),
@@ -712,6 +720,7 @@ def _reexec(env: dict, argv: list[str]) -> None:
 
 _MODEL_FLAGS = ("--model-path", "--model")
 _PARALLEL_FLAGS = {
+    "--attention-data-parallel-size": "attn_dp_size",
     "--tp": "tp_size", "--tensor-parallel-size": "tp_size",
     "--ep": "ep_size", "--expert-parallel-size": "ep_size",
     "--pp": "pp_size", "--pipeline-parallel-size": "pp_size",

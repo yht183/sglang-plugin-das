@@ -54,7 +54,7 @@ def convolve(q, k, v, weight, cache, slots, prefix):
     if q.ndim != 2 or not q.is_cuda:
         return None
     rows, width = q.shape
-    if (width not in (512, 1024) or not 1024 <= rows <= 32768
+    if (width not in (512, 1024, 2048) or not 1024 <= rows <= 32768
             or k.shape != q.shape or v.shape != (rows, 2 * width)
             or weight.shape != (4 * width, 4) or weight.dtype != torch.float32
             or not weight.is_contiguous() or cache.shape[1:] != (3, 4 * width)

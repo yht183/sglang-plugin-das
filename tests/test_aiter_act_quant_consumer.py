@@ -69,7 +69,7 @@ class ConsumerTests(unittest.TestCase):
         return calls
 
     def test_humming_gate_up_and_partial_chunk(self):
-        for width in (512, 1024):
+        for width in (512, 1024, 2048):
             calls = self.run_core([32768, 80, 1], N=width, humming=True, triton_quant=False)
             self.assertEqual([c[:3] for c in calls],
                              [('fused', 'bf16', 'int8'), ('gemm2', True, True)] * 3)
@@ -94,6 +94,9 @@ class ConsumerTests(unittest.TestCase):
                 with TARGET.k32_prefill(True):
                     self.assertEqual(entry(), "private")
                     self.assertEqual(entry(n=1024), "private")
+                    self.assertEqual(entry(n=2048), "private")
+                    self.assertEqual(entry(experts=288, ep=2, n=1024), "private")
+                    self.assertEqual(entry(experts=288, ep=2, n=2048), "private")
                     build.assert_called_with(baseline, humming=True)
                     for args in (dict(experts=128), dict(topk=8), dict(n=1280),
                                  dict(k=4096), dict(ep=2), dict(activation="situ")):
