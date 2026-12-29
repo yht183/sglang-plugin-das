@@ -3,6 +3,20 @@ import triton
 import triton.language as tl
 
 
+def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets):
+    import flash_kda
+
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+    cu = offsets.to(dtype=torch.int64).contiguous() if indices.numel() > 1 else None
+    flash_kda.fwd(
+        q.contiguous(), k.contiguous(), v.contiguous(), g.to(q.dtype).contiguous(),
+        beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.float().contiguous(),
+        dt_bias.reshape(-1, 64).float().contiguous(), -5.0, states, states,
+        cu_seqlens=cu, state_indices=indices.reshape(-1).int().contiguous(),
+    )
+    return out
+
+
 def padded_kda(q, k, v, g, beta, a_log, dt_bias, states, indices):
     import flash_kda
     from torch.nn.functional import pad
