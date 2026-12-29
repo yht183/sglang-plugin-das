@@ -74,13 +74,13 @@ class KimiK32MoE(KimiK3MoE):
         if self._ep_a2a or self._shared_experts_tp1 or self.routed_scaling_factor != 1:
             raise ValueError("K3.2 expects TP-sharded experts and unit routing scale")
 
-    def forward(self, x, *, prefill=False, residual=None):
+    def forward(self, x, *, prefill=False, residual=None, input_quant_args=None):
         large = prefill and x.size(0) >= 1024
         work = None
-        codes = None
+        codes = input_quant_args
         if large and self.shared_group is not None:
             ffn = self.shared_experts
-            if self.reuse_quant:
+            if self.reuse_quant and codes is None:
                 from .prefill import shared_quant
 
                 codes = shared_quant(x, ffn.gate_up_proj, self.routed_expert_down_proj)
@@ -145,6 +145,13 @@ class DecoderLayer(nn.Module):
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
         self.moe_graph = None
         self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
+        self.fuse_mix = (
+            fast_prefill() and self.block_sparse_moe.reuse_quant
+            and os.getenv("HCU_K32_FUSE_MIX_QUANT", "1") == "1"
+            and get_parallel().tp_size in (4, 8)
+            and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
+                        "gcnArchName", "").startswith("gfx936")
+        )
         self.pipeline_kda = (
             attention is KimiK32DeltaAttention and fast_prefill()
             and os.getenv("HCU_K32_PIPELINE_KDA") == "1"
@@ -160,36 +167,61 @@ class DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(h, eps=self.eps)
 
     def forward(self, x, blocks, batch):
-        attn_input = _mix(
-            x, blocks, self.self_attention_res_norm, self.self_attention_res_proj,
-            self.eps, self.input_layernorm,
-        )
         prefill = batch.forward_mode.is_extend_without_speculative()
-        group = self.block_sparse_moe.shared_group
+        moe = self.block_sparse_moe
+        group = moe.shared_group
         parts = kda_reduce_parts(x.size(0)) if self.pipeline_kda and prefill and group is not None else 1
+        fuse = (self.fuse_mix and prefill and parts == 1 and 8000 <= x.size(0) <= 32768
+                and x.size(1) == 4352 and not torch.cuda.is_current_stream_capturing())
+        if fuse:
+            from .prefill import can_share_quant, mix_quant
+
+        attn = self.self_attn
+        attn_codes = None
+        if (fuse and blocks and isinstance(attn, KimiK32DeltaAttention) and attn.reuse_quant
+                and can_share_quant(x, attn.c_proj, attn.v_proj)):
+            _, attn_codes = mix_quant(
+                x, blocks, self.self_attention_res_norm.weight, self.self_attention_res_proj.weight,
+                self.eps, self.input_layernorm.weight, keep_hidden=False,
+            )
+            attn_input = x
+        else:
+            attn_input = _mix(
+                x, blocks, self.self_attention_res_norm, self.self_attention_res_proj,
+                self.eps, self.input_layernorm,
+            )
+        moe_codes = None
         if parts > 1:
             from .prefill import reduce_and_mix
 
-            y = self.self_attn(attn_input, batch, skip_all_reduce=True)
+            y = attn(attn_input, batch, skip_all_reduce=True)
             x, moe_input = reduce_and_mix(
                 x, y, blocks, self.mlp_res_norm.weight, self.mlp_res_proj.weight,
                 self.eps, self.post_attention_layernorm.weight, group, parts, self.starts_block,
             )
         else:
-            y = self.self_attn(attn_input, batch)
+            y = (attn(attn_input, batch, input_quant_args=attn_codes)
+                 if attn_codes is not None else attn(attn_input, batch))
             if self.starts_block:
                 blocks.append(x)
                 x = y
             else:
                 x = x + y
-            moe_input = _mix(
-                x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
-            )
+            if (fuse and group is not None and blocks
+                    and can_share_quant(x, moe.shared_experts.gate_up_proj, moe.routed_expert_down_proj)):
+                moe_input, moe_codes = mix_quant(
+                    x, blocks, self.mlp_res_norm.weight, self.mlp_res_proj.weight,
+                    self.eps, self.post_attention_layernorm.weight, keep_hidden=True,
+                )
+            else:
+                moe_input = _mix(
+                    x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
+                )
         if self.fuse_residual and prefill and x.size(0) >= 1024:
             if self.moe_graph is not None and batch.batch_size == 1 and x.size(0) == 4000:
                 return self.moe_graph(self.block_sparse_moe, moe_input, x)
-            return self.block_sparse_moe(moe_input, prefill=True, residual=x)
-        return x + self.block_sparse_moe(moe_input, prefill=prefill)
+            return moe(moe_input, prefill=True, residual=x, input_quant_args=moe_codes)
+        return x + moe(moe_input, prefill=prefill, input_quant_args=moe_codes)
 
 
 class TextBody(nn.Module):

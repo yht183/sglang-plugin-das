@@ -88,11 +88,11 @@ class KimiK32DeltaAttention(nn.Module):
             parallel_group=group, prefix=f"{prefix}.o_proj",
         )
 
-    def forward(self, x, batch, *, skip_all_reduce=False):
+    def forward(self, x, batch, *, skip_all_reduce=False, input_quant_args=None):
         if self.reuse_quant and x.size(0) >= 1024 and batch.forward_mode.is_extend_without_speculative():
             from .prefill import project_with_shared_quant
 
-            c, v = project_with_shared_quant(x, self.c_proj, self.v_proj)
+            c, v = project_with_shared_quant(x, self.c_proj, self.v_proj, codes=input_quant_args)
             latent = self.latent_norm(self.latent_act(c))
             q, k, gate = project_with_shared_quant(latent, self.q_proj, self.k_proj, self.g_proj)
         else:

@@ -1,23 +1,27 @@
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
+
+
+def can_share_quant(x, *layers):
+    from hcu_sglang.layers.quantization.slimquant_w4a8 import SlimQuantW4A8Int8LinearMethod
+
+    return (x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous()
+            and all(isinstance(layer.quant_method, SlimQuantW4A8Int8LinearMethod)
+                    and layer.bias is None and layer.weight.size(0) == x.size(1)
+                    for layer in layers))
 
 
 def shared_quant(x, *layers):
-    from hcu_sglang.layers.quantization.slimquant_w4a8 import (
-        SlimQuantW4A8Int8LinearMethod, per_token_quant_int8,
-    )
+    from hcu_sglang.layers.quantization.slimquant_w4a8 import per_token_quant_int8
 
-    if (x.ndim != 2 or x.dtype != torch.bfloat16 or not x.is_contiguous()
-            or not all(isinstance(layer.quant_method, SlimQuantW4A8Int8LinearMethod)
-                       and layer.bias is None and layer.weight.size(0) == x.size(1)
-                       for layer in layers)):
-        return None
-    return per_token_quant_int8(x)
+    return per_token_quant_int8(x) if can_share_quant(x, *layers) else None
 
 
-def project_with_shared_quant(x, *layers):
-    codes = shared_quant(x, *layers)
+def project_with_shared_quant(x, *layers, codes=None):
+    if codes is None:
+        codes = shared_quant(x, *layers)
     if codes is None:
         return tuple(layer(x)[0] for layer in layers)
     return tuple(layer.quant_method.apply(layer, x, input_quant_args=codes) for layer in layers)
@@ -37,9 +41,9 @@ def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets):
     return out
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["Codes"])
 def _mix_kernel(Sources, Score, Project, Norm, Output, EPS: tl.constexpr,
-                N: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr):
+                N: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr, Codes=None, Scales=None):
     col = tl.arange(0, BLOCK)
     row = tl.program_id(0)
     offsets = row * H + col
@@ -64,7 +68,28 @@ def _mix_kernel(Sources, Score, Project, Norm, Output, EPS: tl.constexpr,
     if Norm is not None:
         scale = tl.rsqrt(tl.sum(acc * acc, 0) / H + EPS)
         acc = acc * scale * tl.load(Norm + col, valid, 0).to(tl.float32)
-    tl.store(Output + offsets, acc, valid)
+    if Codes is None:
+        tl.store(Output + offsets, acc, valid)
+    else:
+        y = acc.to(tl.bfloat16)
+        if Output is not None:
+            tl.store(Output + offsets, y, valid)
+        v = tl.where(valid, y.to(tl.float32), 0.0)
+        amax = tl.maximum(tl.max(tl.abs(v), 0), 1.e-10)
+        q = libdevice.nearbyint(v * (127 / amax)).to(tl.int8)
+        tl.store(tl.multiple_of(Codes, 8) + offsets, q, valid)
+        tl.store(Scales + row, amax / 127)
+
+
+def mix_quant(x, blocks, score, project, eps, norm, *, keep_hidden):
+    rows, h = x.shape
+    output = torch.empty_like(x) if keep_hidden else None
+    codes = torch.empty_like(x, dtype=torch.int8)
+    scales = torch.empty((rows, 1), device=x.device, dtype=torch.float32)
+    sources = tuple(t.contiguous() for t in (*blocks, x))
+    _mix_kernel[(rows,)](sources, score, project, norm, output, eps,
+                         len(sources), h, triton.next_power_of_2(h), codes, scales, num_warps=4)
+    return output, (codes, scales)
 
 
 def mix(x, blocks, score, project, eps, norm):

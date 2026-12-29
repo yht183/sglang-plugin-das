@@ -16,11 +16,18 @@ class TestSharedQuant(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("k32_prefill", path)
         self.target = importlib.util.module_from_spec(spec)
         tl = SimpleNamespace(constexpr=object())
+
+        def jit(fn=None, *, do_not_specialize_on_alignment=None):
+            if do_not_specialize_on_alignment is not None:
+                self.assertEqual(do_not_specialize_on_alignment, ["Codes"])
+            return fn if fn is not None else (lambda kernel: kernel)
+
         self.codes = Mock(return_value=(object(), object()))
         modules = patch.dict("sys.modules", {
             "torch": SimpleNamespace(bfloat16="bf16"),
-            "triton": SimpleNamespace(jit=lambda fn: fn, language=tl),
+            "triton": SimpleNamespace(jit=jit, language=tl),
             "triton.language": tl,
+            "triton.language.extra": SimpleNamespace(libdevice=object()),
             "hcu_sglang.layers.quantization.slimquant_w4a8": SimpleNamespace(
                 SlimQuantW4A8Int8LinearMethod=QuantMethod,
                 per_token_quant_int8=self.codes,
@@ -41,6 +48,16 @@ class TestSharedQuant(unittest.TestCase):
             results = self.target.project_with_shared_quant(self.x, *args)
             self.assertEqual(results, tuple((p, self.codes.return_value) for p in args))
         self.assertEqual(self.codes.call_count, 2)
+
+    def test_prequantized_projections_skip_requantization(self):
+        args = self.layers[:2]
+        supplied = object(), object()
+        self.assertTrue(self.target.can_share_quant(self.x, *args))
+        results = self.target.project_with_shared_quant(self.x, *args, codes=supplied)
+        self.assertEqual(results, tuple((p, supplied) for p in args))
+        self.codes.assert_not_called()
+        self.target.project_with_shared_quant(self.x, *args)
+        self.codes.assert_called_once_with(self.x)
 
     def test_fallback_preserves_every_layer(self):
         for obj, values in [

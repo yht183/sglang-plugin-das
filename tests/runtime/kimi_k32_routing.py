@@ -4,7 +4,7 @@ from unittest.mock import patch
 import torch
 
 from hcu_sglang.models.kimi_k32_flash.conv import convolve
-from hcu_sglang.models.kimi_k32_flash.prefill import add_residual, mix, reduce_and_mix
+from hcu_sglang.models.kimi_k32_flash.prefill import add_residual, mix, mix_quant, reduce_and_mix
 from hcu_sglang.models.kimi_k32_flash.routing import capture_routing, select_random, wrap_align
 
 
@@ -51,6 +51,31 @@ class K32RoutingTests(unittest.TestCase):
             changed[pos] = value
             self.assertIsNone(convolve(*changed))
         self.assertTrue(torch.equal(cache, previous))
+
+    def test_mix_quant(self):
+        from lightop.quant import per_token_quant_int8
+
+        def rand(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16, device="cuda")
+
+        for rows, count in ((257, 1), (8013, 3), (1024, 6)):
+            x = rand(rows, 4352)
+            blocks = [rand(*x.shape) for _ in range(count)]
+            score, project, norm = rand(4352), rand(1, 4352), rand(4352)
+            for t in [*blocks, x]:
+                t[0].zero_()
+            expected = mix(x, blocks, score, project, 1e-5, norm)
+            q, scale = per_token_quant_int8(expected)
+            for keep in (True, False):
+                y, (codes, scales) = mix_quant(
+                    x, blocks, score, project, 1e-5, norm, keep_hidden=keep
+                )
+                if keep:
+                    self.assertTrue(torch.equal(y, expected))
+                else:
+                    self.assertIsNone(y)
+                self.assertTrue(torch.equal(codes, q))
+                self.assertTrue(torch.equal(scales, scale))
 
     def test_reduce_and_mix(self):
         def rand(*dims):
