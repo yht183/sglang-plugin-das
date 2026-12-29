@@ -47,7 +47,7 @@ def _library():
                         output.replace(path)
                 break
     lib = ctypes.CDLL(str(path))
-    lib.select16.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int]
+    lib.select16.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2
     lib.align576.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 2
     lib.select16.restype = lib.align576.restype = ctypes.c_int
     return lib
@@ -72,7 +72,7 @@ def _supported(x):
             and (not torch.cuda.is_current_stream_capturing() or _moe_capture.get()))
 
 
-def select_random(ranking, scores, k):
+def select_random(ranking, scores, k, *, from_logits=False):
     if (k != 16 or not _supported(ranking) or ranking.shape[1] != 576
             or ranking.shape[0] % 4 or ranking.shape != scores.shape
             or ranking.device != scores.device or not scores.is_contiguous()
@@ -84,7 +84,7 @@ def select_random(ranking, scores, k):
     with torch.cuda.device(ranking.device):
         status = _library().select16(
             torch.cuda.current_stream().cuda_stream, ranking.data_ptr(), scores.data_ptr(),
-            ids.data_ptr(), weights.data_ptr(), rows,
+            ids.data_ptr(), weights.data_ptr(), rows, int(from_logits),
         )
     if status:
         raise RuntimeError(f"K3.2 expert selection failed with HIP status {status}")

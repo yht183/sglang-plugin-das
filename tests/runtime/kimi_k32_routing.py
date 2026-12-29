@@ -110,6 +110,18 @@ class K32RoutingTests(unittest.TestCase):
             expected = sel / sel.sum(1, keepdim=True).clamp_min(1e-20)
             torch.testing.assert_close(w, expected, rtol=1e-6, atol=2e-7)
 
+    def test_selected_sigmoid(self):
+        for n in (1024, 4000, 8000, 32000):
+            rank = torch.rand(n, 576, device="cuda")
+            logits = torch.randn_like(rank) * 8
+            logits[0].fill_(-1000)
+            logits[1].fill_(1000)
+            rank[2].fill_(0.5)
+            ids, weights = select_random(rank, logits, 16, from_logits=True)
+            i, w = select_random(rank, logits.sigmoid(), 16)
+            self.assertTrue(torch.equal(ids, i))
+            torch.testing.assert_close(weights, w, rtol=1e-6, atol=2e-7)
+
     def test_align(self):
         def unexpected(*args):
             self.fail("unexpected fallback")
@@ -139,25 +151,25 @@ class K32RoutingTests(unittest.TestCase):
         main = torch.cuda.current_stream()
         stream.wait_stream(main)
         with torch.cuda.stream(stream):
-            select_random(x, y, 16)
+            select_random(x, y, 16, from_logits=True)
         main.wait_stream(stream)
         torch.cuda.synchronize()
         with torch.cuda.stream(stream), capture_routing():
             graph.capture_begin(capture_error_mode="thread_local")
             try:
-                ids, weights = select_random(x, y, 16)
+                ids, weights = select_random(x, y, 16, from_logits=True)
             finally:
                 graph.capture_end()
         main.wait_stream(stream)
         for _ in range(3):
             x.uniform_()
             y.uniform_()
-            ref_ids, ref_weights = select_random(x, y, 16)
+            ref_ids, ref_weights = select_random(x, y, 16, from_logits=True)
             graph.replay()
             self.assertTrue(torch.equal(ids, ref_ids))
             self.assertTrue(torch.equal(weights, ref_weights))
         with patch.object(torch.cuda, "is_current_stream_capturing", return_value=True):
-            self.assertIsNone(select_random(x, y, 16))
+            self.assertIsNone(select_random(x, y, 16, from_logits=True))
 
     def test_guards(self):
         align = wrap_align(lambda *args: "fallback")

@@ -97,19 +97,19 @@ class KimiK32MoE(KimiK3MoE):
             logits = torch.mm(x, self.gate.weight.t(), out_dtype=torch.float32)
         else:
             logits = F.linear(x.float(), self.gate.weight.float())
-        scores = logits.sigmoid()
         route = None
         if self.benchmark:
             if self.generator is None:
                 self.generator = torch.Generator(device=x.device).manual_seed(3200 + self.layer_idx)
-            ranking = torch.rand(scores.shape, device=x.device, generator=self.generator)
+            ranking = torch.rand(logits.shape, device=x.device, generator=self.generator)
             if large and self.hip_routing:
                 from .routing import select_random
 
-                route = select_random(ranking, scores, self.k)
-        else:
-            ranking = scores + self.gate.e_score_correction_bias
+                route = select_random(ranking, logits, self.k, from_logits=True)
         if route is None:
+            scores = logits.sigmoid()
+            if not self.benchmark:
+                ranking = scores + self.gate.e_score_correction_bias
             ids = ranking.topk(self.k, dim=-1).indices
             selected = scores.gather(1, ids)
             weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-20)

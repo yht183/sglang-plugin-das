@@ -1,4 +1,6 @@
 #include <hip/hip_runtime.h>
+
+template <bool FromLogits>
 __global__ void k32_select16(const float *__restrict__ ranking, const float *__restrict__ scores,
                              int *__restrict__ ids, float *__restrict__ weights) {
     int row = blockIdx.x * 4 + threadIdx.x / 64;
@@ -33,6 +35,8 @@ __global__ void k32_select16(const float *__restrict__ ranking, const float *__r
     if (lane < 16) {
         ids[16 * row + lane] = selected;
         weight = scores[row * 576 + selected];
+        if constexpr (FromLogits)
+            weight = 1.f / (1.f + expf(-weight));
         float total = weight;
 #pragma unroll
         for (int i = 8; i; i >>= 1)
@@ -43,10 +47,13 @@ __global__ void k32_select16(const float *__restrict__ ranking, const float *__r
 }
 
 extern "C" int select16(void *stream, const float *r, const float *s, int *ids, float *w,
-                        int rows) {
+                        int rows, int from_logits) {
     if (rows % 4)
         return -1;
-    k32_select16<<<rows / 4, 256, 0, (hipStream_t)stream>>>(r, s, ids, w);
+    if (from_logits)
+        k32_select16<true><<<rows / 4, 256, 0, (hipStream_t)stream>>>(r, s, ids, w);
+    else
+        k32_select16<false><<<rows / 4, 256, 0, (hipStream_t)stream>>>(r, s, ids, w);
     return hipGetLastError();
 }
 
