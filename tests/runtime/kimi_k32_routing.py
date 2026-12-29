@@ -1,0 +1,73 @@
+import unittest
+
+import torch
+
+from hcu_sglang.models.kimi_k32_flash.prefill import add_residual
+from hcu_sglang.models.kimi_k32_flash.routing import select_random, wrap_align
+
+
+@unittest.skipUnless(torch.cuda.is_available() and
+                     torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"), "gfx936")
+class K32RoutingTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(1234)
+
+    def test_top16(self):
+        for n in (1024, 4000, 8000, 32000):
+            rank = torch.rand(n, 576, device="cuda")
+            rank[0].fill_(0.5)
+            scores = torch.randn_like(rank).sigmoid()
+            scores[1].zero_()
+            ids, w = select_random(rank, scores, 16)
+            self.assertEqual(ids.dtype, torch.int32)
+            self.assertEqual(w.dtype, torch.float32)
+            indices = ids.long()
+            ordered = ids.sort(1).values
+            self.assertTrue((ordered[:, 1:] != ordered[:, :-1]).all().item())
+            self.assertTrue(torch.equal(rank.gather(1, indices), rank.topk(16, dim=1).values))
+            self.assertEqual(ids[0].tolist(), list(range(16)))
+            sel = scores.gather(1, indices)
+            expected = sel / sel.sum(1, keepdim=True).clamp_min(1e-20)
+            torch.testing.assert_close(w, expected, rtol=1e-6, atol=2e-7)
+
+    def test_align(self):
+        def unexpected(*args):
+            self.fail("unexpected fallback")
+
+        align = wrap_align(unexpected)
+        for n in (1024, 4000, 8000, 32000):
+            for e in (8, 576):
+                ids = torch.randint(e, (n, 16), device="cuda", dtype=torch.int32)
+                for block in (16, 32, 64, 128):
+                    out, experts, padded = align(ids, block, 576)
+                    cnt = padded.item()
+                    hist = ids.flatten().long().bincount(minlength=576)
+                    self.assertEqual(cnt, (((hist + block - 1) // block).sum() * block).item())
+                    self.assertTrue((out[cnt:] == ids.numel()).all().item())
+                    mask = out[:cnt] != ids.numel()
+                    valid = out[:cnt][mask]
+                    self.assertTrue(torch.equal(valid.sort().values,
+                                                torch.arange(ids.numel(), device="cuda")))
+                    rows = experts[:cnt // block].repeat_interleave(block)
+                    self.assertTrue(torch.equal(rows[mask], ids.flatten()[valid.long()]))
+
+    def test_guards(self):
+        align = wrap_align(lambda *args: "fallback")
+        ids = torch.zeros((1024, 16), dtype=torch.int32, device="cuda")
+        for args in ((ids, 8, 576), (ids, 16, 576, ids), (ids[:80], 16, 576),
+                     (ids.long(), 16, 576), (ids[:, :8], 16, 576), (ids, 64, 256)):
+            self.assertEqual(align(*args), "fallback")
+        x = torch.empty((1025, 576), device="cuda")
+        for r, s, k in ((x, x, 16), (x[:1024], x, 16), (x, x, 8),
+                        (x[:1024].half(), x[:1024], 16), (x[:1], x[:1], 16)):
+            self.assertIsNone(select_random(r, s, k))
+
+    def test_residual(self):
+        for n in (1025, 8000):
+            a, b, c = torch.randn(3, n, 4352, dtype=torch.bfloat16, device="cuda")
+            self.assertTrue(torch.equal(add_residual(a, b, c), a + (b + c)))
+            self.assertTrue(torch.equal(add_residual(a.T, b.T, c.T), a.T + (b.T + c.T)))
+
+
+if __name__ == "__main__":
+    unittest.main()

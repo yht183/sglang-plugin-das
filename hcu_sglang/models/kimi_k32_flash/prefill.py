@@ -117,3 +117,24 @@ def attend(q, values, blocks, prefix):
     _attend_kernel[(q.size(0),)](q, values, blocks, output, prefix, 32, 256, 512, 4, 32,
                                  num_warps=4, num_stages=1)
     return output
+
+
+@triton.jit
+def _k32_residual(A, B, C, Out, N, BLOCK: tl.constexpr):
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < N
+    a = tl.load(A + i, valid, 0.).to(tl.float32)
+    b = tl.load(B + i, valid, 0.).to(tl.float32)
+    c = tl.load(C + i, valid, 0.).to(tl.float32)
+    t = (a + b).to(tl.bfloat16).to(tl.float32)
+    tl.store(Out + i, t + c, valid)
+
+
+def add_residual(residual, shared, routed):
+    if not all(t.is_contiguous() and t.dtype == torch.bfloat16 and t.shape == residual.shape
+               and t.device == residual.device for t in (residual, shared, routed)):
+        return residual + (shared + routed)
+    out = torch.empty_like(residual)
+    n = out.numel()
+    _k32_residual[(triton.cdiv(n, 4096),)](shared, routed, residual, out, n, 4096, num_warps=4)
+    return out

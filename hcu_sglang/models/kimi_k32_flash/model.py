@@ -66,13 +66,14 @@ class KimiK32MoE(KimiK3MoE):
         self.k = config.num_experts_per_token
         self.benchmark = benchmark_mode()
         self.bf16_router = os.getenv("HCU_K32_BF16_ROUTER", "0") == "1"
+        self.hip_routing = fast_prefill() and os.getenv("HCU_K32_HIP_ROUTING") == "1"
         self.shared_group = None
         self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
         self.generator = None
         if self._ep_a2a or self._shared_experts_tp1 or self.routed_scaling_factor != 1:
             raise ValueError("K3.2 expects TP-sharded experts and unit routing scale")
 
-    def forward(self, x, *, prefill=False):
+    def forward(self, x, *, prefill=False, residual=None):
         large = prefill and x.size(0) >= 1024
         work = None
         codes = None
@@ -96,15 +97,25 @@ class KimiK32MoE(KimiK3MoE):
         else:
             logits = F.linear(x.float(), self.gate.weight.float())
         scores = logits.sigmoid()
-        ranking = scores + self.gate.e_score_correction_bias
+        route = None
         if self.benchmark:
             if self.generator is None:
                 self.generator = torch.Generator(device=x.device).manual_seed(3200 + self.layer_idx)
             ranking = torch.rand(scores.shape, device=x.device, generator=self.generator)
-        ids = ranking.topk(self.k, dim=-1).indices
-        selected = scores.gather(1, ids)
-        weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-20)
-        routing = StandardTopKOutput(weights, ids.int(), logits)
+            if large and self.hip_routing:
+                from .routing import select_random
+
+                route = select_random(ranking, scores, self.k)
+        else:
+            ranking = scores + self.gate.e_score_correction_bias
+        if route is None:
+            ids = ranking.topk(self.k, dim=-1).indices
+            selected = scores.gather(1, ids)
+            weights = selected / selected.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+            ids = ids.int()
+        else:
+            ids, weights = route
+        routing = StandardTopKOutput(weights, ids, logits)
         proj = self.routed_expert_down_proj
         latent = (proj(x)[0] if codes is None
                   else proj.quant_method.apply(proj, x, input_quant_args=codes))
@@ -116,7 +127,12 @@ class KimiK32MoE(KimiK3MoE):
             shared = self.shared_experts(x)
             if self.tp_size > 1:
                 shared = self._reduce_shared(shared)
-        return shared + self.routed_expert_up_proj(routed)[0]
+        out = self.routed_expert_up_proj(routed)[0]
+        if residual is not None:
+            from .prefill import add_residual
+
+            return add_residual(residual, shared, out)
+        return shared + out
 
 
 class DecoderLayer(nn.Module):
@@ -126,6 +142,7 @@ class DecoderLayer(nn.Module):
         attention = KimiK32DeltaAttention if config.is_kda_layer(index) else KimiK32MoBA
         self.self_attn = attention(config, index, quant_config, f"{prefix}.self_attn")
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
+        self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
         self.starts_block = index % config.attn_res_block_size == 0
         self.eps = config.rms_norm_eps
         h = config.hidden_size
@@ -150,9 +167,10 @@ class DecoderLayer(nn.Module):
         moe_input = _mix(
             x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
         )
-        return x + self.block_sparse_moe(
-            moe_input, prefill=batch.forward_mode.is_extend_without_speculative()
-        )
+        prefill = batch.forward_mode.is_extend_without_speculative()
+        if self.fuse_residual and prefill and x.size(0) >= 1024:
+            return self.block_sparse_moe(moe_input, prefill=True, residual=x)
+        return x + self.block_sparse_moe(moe_input, prefill=prefill)
 
 
 class TextBody(nn.Module):

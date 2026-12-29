@@ -193,6 +193,13 @@ def build_aiter_act_quant(original, *, humming=False):
         if not callable(getattr(hip, "launch", None)):
             raise RuntimeError("K3.2 Flash requires humming-das HIP launch support")
         namespace["_hcu_fuse"] = _humming_silu_mul_int8
+        if os.getenv("HCU_K32_HIP_ROUTING") == "1":
+            from hcu_sglang.models.kimi_k32_flash.serving import fast_prefill
+
+            if fast_prefill():
+                from hcu_sglang.models.kimi_k32_flash.routing import wrap_align
+
+                namespace["moe_align_block_size"] = wrap_align(namespace["moe_align_block_size"])
     else:
         from hcu_sglang.layers.quantization.aiter_act_quant_kernel import silu_mul_int8
 
