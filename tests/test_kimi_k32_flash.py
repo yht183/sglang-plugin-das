@@ -10,7 +10,9 @@ from hcu_sglang.models.kimi_k32_flash.layout import kda_reduce_parts, query_layo
 from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
     check_weight_bytes, draft_config, plan_weights,
 )
-from hcu_sglang.models.kimi_k32_flash.serving import benchmark_prefix, set_effort
+from hcu_sglang.models.kimi_k32_flash.serving import (
+    around_admit, benchmark_prefix, benchmark_span, set_effort,
+)
 from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count
 
 
@@ -44,6 +46,64 @@ class KdaPrefillPartsTest(unittest.TestCase):
     def test_boundaries(self):
         sizes = (80, 4000, 7999, 8000, 8001, 16383, 16384, 32000, 32768)
         self.assertEqual([kda_reduce_parts(n) for n in sizes], [1, 1, 1, 2, 2, 2, 3, 3, 3])
+
+
+class ChunkedBenchmarkTests(unittest.TestCase):
+    @staticmethod
+    def request(hit, start=0):
+        return SimpleNamespace(
+            extra_key=f"k32-benchmark-{hit}", prefix_len=start, origin_input_ids=range(32000),
+            output_ids=[], retracted_stain=False,
+        )
+
+    def test_admission_charges_only_computed_rows(self):
+        for chunk in (8196, 16392, 32768):
+            adder = SimpleNamespace(rem_chunk_tokens=chunk, can_run_list=[])
+
+            def accept(owner, req):
+                self.assertEqual(owner.rem_chunk_tokens, chunk + 28000)
+                owner.can_run_list.append(req)
+                owner.rem_chunk_tokens -= len(req.origin_input_ids)
+                return True
+
+            self.assertTrue(around_admit(accept, adder, self.request(28000)))
+            self.assertEqual(adder.rem_chunk_tokens, chunk - 4000)
+
+    def test_no_credit_on_rejection_or_resume(self):
+        adder = SimpleNamespace(rem_chunk_tokens=8196, can_run_list=[])
+        seen = []
+
+        def reject(owner, req):
+            seen.append(owner.rem_chunk_tokens)
+
+        around_admit(reject, adder, self.request(31680))
+        around_admit(reject, adder, self.request(4000, 12196))
+        around_admit(reject, adder, SimpleNamespace(prefix_len=0, extra_key=None))
+        self.assertEqual(seen, [8196 + 31680, 8196, 8196])
+        self.assertEqual(adder.rem_chunk_tokens, 8196)
+
+    def test_chunk_prefix_is_not_a_cache_hit(self):
+        for hit in (0, 4000, 28000, 31680):
+            for chunk in (8196, 16392, 32768):
+                start = 0
+                rows = 0
+                while start < 32000:
+                    size = min(32000 - start, chunk + (hit if start == 0 else 0))
+                    prefix, cached = benchmark_span(self.request(hit, start), size)
+                    self.assertEqual(cached, hit)
+                    self.assertLessEqual(start + size - prefix, chunk)
+                    rows += start + size - prefix
+                    start += size
+                self.assertEqual(rows, 32000 - hit)
+
+    def test_invalid_chunks(self):
+        for hit, start, size in ((28000, 0, 8196), (4000, 2, 8196), (0, 31990, 20)):
+            with self.assertRaises(ValueError):
+                benchmark_span(self.request(hit, start), size)
+        req = self.request(0)
+        req.retracted_stain = True
+        with self.assertRaises(ValueError):
+            benchmark_span(req, 8196)
 
 
 class KimiK32MetadataTests(unittest.TestCase):

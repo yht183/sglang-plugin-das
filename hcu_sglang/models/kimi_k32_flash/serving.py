@@ -80,6 +80,37 @@ def after_completion(result, self, request, raw_request=None):
     return result
 
 
+def around_admit(original, self, req, *args, **kwargs):
+    marker = "k32-benchmark-"
+    if (self.rem_chunk_tokens is None or self.rem_chunk_tokens <= 0 or req.prefix_len
+            or not (req.extra_key or "").startswith(marker)):
+        return original(self, req, *args, **kwargs)
+    credit = int(req.extra_key[len(marker):])
+    if not 0 <= credit < len(req.origin_input_ids):
+        raise ValueError("Invalid benchmark prefix")
+    available = self.rem_chunk_tokens
+    admitted = len(self.can_run_list)
+    self.rem_chunk_tokens += credit
+    try:
+        return original(self, req, *args, **kwargs)
+    finally:
+        if len(self.can_run_list) == admitted:
+            self.rem_chunk_tokens = available
+
+
+def benchmark_span(req, size):
+    marker = "k32-benchmark-"
+    start = req.prefix_len
+    total = len(req.origin_input_ids)
+    if (not (req.extra_key or "").startswith(marker) or req.output_ids
+            or req.retracted_stain or not 0 <= start < start + size <= total):
+        raise ValueError("K3.2 benchmark requires unretracted prompt chunks")
+    target = int(req.extra_key[len(marker):])
+    if not 0 <= target < total or (start and start < target) or start + size <= target:
+        raise ValueError("Invalid benchmark prefix or chunk boundary")
+    return max(start, target), target
+
+
 def after_extend(result, self):
     if not benchmark_mode() or self.model_config.hf_config.model_type != MODEL_TYPE:
         return result
@@ -91,18 +122,19 @@ def after_extend(result, self):
 
     if not get_memory().disable_radix_cache or self.return_logprob or self.mamba_track_mask is not None:
         raise ValueError("K3.2 benchmarks require private KV without prefix sharing or logprobs")
-    spans, prefixes = [], []
+    spans, prefixes, hits = [], [], []
     start = 0
     for req, size in zip(self.reqs, self.extend_lens):
-        if (not (req.extra_key or "").startswith(marker) or req.prefix_len
-                or size != len(req.origin_input_ids) or req.output_ids):
-            raise ValueError("K3.2 benchmark requires full, unretracted, unchunked prompts")
-        prefix = int(req.extra_key[len(marker):])
-        if not 0 <= prefix < size:
-            raise ValueError("Invalid benchmark prefix")
-        spans.append(slice(start + prefix, start + size))
+        prefix, hit = benchmark_span(req, size)
+        spans.append(slice(start + prefix - req.prefix_len, start + size))
         prefixes.append(prefix)
+        hits.append(hit)
         start += size
+    for req, prefix, hit in zip(self.reqs, prefixes, hits):
+        req.prefix_len = prefix
+        req.cached_tokens = req.cached_tokens_device = hit
+    if all(sl.stop - sl.start == size for sl, size in zip(spans, self.extend_lens)):
+        return result
     suffixes = [sl.stop - sl.start for sl in spans]
     count = sum(suffixes)
     ids = self.prefill_input_ids_cpu
@@ -114,7 +146,4 @@ def after_extend(result, self):
     self.extend_lens = suffixes
     self.extend_num_tokens = count
     self.extend_logprob_start_lens = suffixes.copy()
-    for req, prefix in zip(self.reqs, prefixes):
-        req.prefix_len = prefix
-        req.cached_tokens = req.cached_tokens_device = prefix
     return result

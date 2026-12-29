@@ -74,7 +74,7 @@ def register_hooks():
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     from .config import KimiK32FlashConfig, KimiK32FlashDraftConfig, KimiK32FlashTextConfig
-    from .serving import after_completion, after_extend, around_chat, benchmark_mode
+    from .serving import after_completion, after_extend, around_admit, around_chat, benchmark_mode
 
     for cls in (KimiK32FlashConfig, KimiK32FlashTextConfig, KimiK32FlashDraftConfig):
         if cls.model_type not in CONFIG_MAPPING:
@@ -90,6 +90,12 @@ def register_hooks():
         around_chat,
         HookType.AROUND,
     )
+    if benchmark_mode() == "prefill":
+        HookRegistry.register(
+            "sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder.add_one_req",
+            around_admit,
+            HookType.AROUND,
+        )
     if benchmark_mode():
         HookRegistry.register(
             "sglang.srt.entrypoints.openai.serving_completions.OpenAIServingCompletion._convert_to_internal_request",
