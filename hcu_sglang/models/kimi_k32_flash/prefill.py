@@ -76,6 +76,28 @@ def mix(x, blocks, score, project, eps, norm):
     return output
 
 
+def reduce_and_mix(x, partial, blocks, score, project, eps, norm, group, parts, starts_block):
+    rows, width = partial.shape
+    size = (rows + parts - 1) // parts
+    chunks = partial.split(size)
+    pending = [torch.distributed.all_reduce(t, group=group, async_op=True) for t in chunks]
+    if starts_block:
+        blocks.append(x)
+    residual = partial if starts_block else torch.empty_like(partial)
+    output = torch.empty_like(partial)
+    sources = tuple(b.contiguous() for b in blocks) + (residual,)
+    for i, (chunk, work) in enumerate(zip(chunks, pending)):
+        span = slice(i * size, i * size + chunk.size(0))
+        work.wait()
+        if not starts_block:
+            torch.add(x[span], chunk, out=residual[span])
+        _mix_kernel[(chunk.size(0),)](
+            tuple(t[span] for t in sources), score, project, norm, output[span], eps,
+            len(sources), width, triton.next_power_of_2(width), num_warps=4,
+        )
+    return residual, output
+
+
 @triton.jit
 def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.constexpr,
                    TOP: tl.constexpr, CHUNK: tl.constexpr, BN: tl.constexpr):

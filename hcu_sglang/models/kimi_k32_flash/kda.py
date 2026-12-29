@@ -81,7 +81,7 @@ class KimiK32DeltaAttention(nn.Module):
             parallel_group=group, prefix=f"{prefix}.o_proj",
         )
 
-    def forward(self, x, batch):
+    def forward(self, x, batch, *, skip_all_reduce=False):
         if self.reuse_quant and x.size(0) >= 1024 and batch.forward_mode.is_extend_without_speculative():
             from .prefill import project_with_shared_quant
 
@@ -99,4 +99,5 @@ class KimiK32DeltaAttention(nn.Module):
             gate = self.g_proj(latent)[0]
         gate = gate.view(1, x.size(0), self.local_heads, self.v_dim)
         y = self.attn(batch, mixed_qkv=mixed, a=forget, b=beta)
-        return self.o_proj(self.o_norm(y, gate).squeeze(0).flatten(1))[0]
+        hidden = self.o_norm(y, gate).squeeze(0).flatten(1)
+        return self.o_proj(hidden, skip_all_reduce=skip_all_reduce)[0]

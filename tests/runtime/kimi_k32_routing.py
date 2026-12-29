@@ -1,8 +1,9 @@
 import unittest
+from unittest.mock import patch
 
 import torch
 
-from hcu_sglang.models.kimi_k32_flash.prefill import add_residual
+from hcu_sglang.models.kimi_k32_flash.prefill import add_residual, mix, reduce_and_mix
 from hcu_sglang.models.kimi_k32_flash.routing import select_random, wrap_align
 
 
@@ -11,6 +12,46 @@ from hcu_sglang.models.kimi_k32_flash.routing import select_random, wrap_align
 class K32RoutingTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1234)
+
+    def test_reduce_and_mix(self):
+        def rand(*dims):
+            return torch.randn(*dims, dtype=torch.bfloat16, device="cuda")
+
+        for rows, parts in ((8001, 2), (32000, 3)):
+            for start in (True, False):
+                width = 4352
+                x = rand(rows, width)
+                partial = rand(rows, width)
+                blocks = [] if start else [rand(rows, width)]
+                source = [*blocks, x] if start else blocks[:]
+                score, proj, norm = rand(width), rand(1, width), rand(width)
+                summed = partial + partial
+                ref = summed if start else x + summed
+                expected = mix(ref, source, score, proj, 1e-5, norm)
+                jobs = []
+                done = []
+                group = object()
+
+                def all_reduce(t, *, group, async_op):
+                    self.assertTrue(async_op)
+                    jobs.append(t)
+
+                    class Work:
+                        def wait(self):
+                            done.append(t)
+                            t.add_(t)
+
+                    return Work()
+
+                with patch("torch.distributed.all_reduce", side_effect=all_reduce):
+                    actual, mixed = reduce_and_mix(
+                        x, partial, blocks, score, proj, 1e-5, norm, group, parts, start
+                    )
+                self.assertEqual(len(jobs), parts)
+                self.assertEqual(jobs, done)
+                self.assertEqual(blocks, source)
+                self.assertTrue(torch.equal(actual, ref))
+                self.assertTrue(torch.equal(mixed, expected))
 
     def test_top16(self):
         for n in (1024, 4000, 8000, 32000):

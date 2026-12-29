@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from hcu_sglang import recipes
 from hcu_sglang.models.kimi_k32_flash import AUX_LAYERS, validate_spec
-from hcu_sglang.models.kimi_k32_flash.layout import query_layout, query_slice
+from hcu_sglang.models.kimi_k32_flash.layout import kda_reduce_parts, query_layout, query_slice
 from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
     check_weight_bytes, draft_config, plan_weights,
 )
@@ -38,6 +38,12 @@ def checkpoint():
         dtype="bfloat16", text_config=text,
         quantization_config=dict(quant_method="slimquant_w4a8", activation_scheme="dynamic"),
     )
+
+
+class KdaPrefillPartsTest(unittest.TestCase):
+    def test_boundaries(self):
+        sizes = (80, 4000, 7999, 8000, 8001, 16383, 16384, 32000, 32768)
+        self.assertEqual([kda_reduce_parts(n) for n in sizes], [1, 1, 1, 2, 2, 2, 3, 3, 3])
 
 
 class KimiK32MetadataTests(unittest.TestCase):

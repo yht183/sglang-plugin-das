@@ -29,3 +29,9 @@ def query_layout(batch, count):
     if len(valid) != size or any(not 0 < n <= w for n, w in zip(valid, widths)):
         raise ValueError("Invalid Eagle3 accepted lengths")
     return widths, valid
+
+
+def kda_reduce_parts(rows):
+    if rows < 8000:
+        return 1
+    return 2 if rows < 16384 else 3

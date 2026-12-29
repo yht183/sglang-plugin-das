@@ -20,6 +20,7 @@ from hcu_sglang.layers.quantization.aiter_act_quant import k32_prefill
 
 from . import AUX_LAYERS, validate_spec
 from .kda import KimiK32DeltaAttention
+from .layout import kda_reduce_parts
 from .moba import KimiK32MoBA
 from .serving import benchmark_mode, fast_prefill
 from .weights import load_checkpoint
@@ -143,6 +144,10 @@ class DecoderLayer(nn.Module):
         self.self_attn = attention(config, index, quant_config, f"{prefix}.self_attn")
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
         self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
+        self.pipeline_kda = (
+            attention is KimiK32DeltaAttention and fast_prefill()
+            and os.getenv("HCU_K32_PIPELINE_KDA") == "1"
+        )
         self.starts_block = index % config.attn_res_block_size == 0
         self.eps = config.rms_norm_eps
         h = config.hidden_size
@@ -158,16 +163,27 @@ class DecoderLayer(nn.Module):
             x, blocks, self.self_attention_res_norm, self.self_attention_res_proj,
             self.eps, self.input_layernorm,
         )
-        y = self.self_attn(attn_input, batch)
-        if self.starts_block:
-            blocks.append(x)
-            x = y
-        else:
-            x = x + y
-        moe_input = _mix(
-            x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
-        )
         prefill = batch.forward_mode.is_extend_without_speculative()
+        group = self.block_sparse_moe.shared_group
+        parts = kda_reduce_parts(x.size(0)) if self.pipeline_kda and prefill and group is not None else 1
+        if parts > 1:
+            from .prefill import reduce_and_mix
+
+            y = self.self_attn(attn_input, batch, skip_all_reduce=True)
+            x, moe_input = reduce_and_mix(
+                x, y, blocks, self.mlp_res_norm.weight, self.mlp_res_proj.weight,
+                self.eps, self.post_attention_layernorm.weight, group, parts, self.starts_block,
+            )
+        else:
+            y = self.self_attn(attn_input, batch)
+            if self.starts_block:
+                blocks.append(x)
+                x = y
+            else:
+                x = x + y
+            moe_input = _mix(
+                x, blocks, self.mlp_res_norm, self.mlp_res_proj, self.eps, self.post_attention_layernorm
+            )
         if self.fuse_residual and prefill and x.size(0) >= 1024:
             return self.block_sparse_moe(moe_input, prefill=True, residual=x)
         return x + self.block_sparse_moe(moe_input, prefill=prefill)
