@@ -125,9 +125,10 @@ def reduce_and_mix(x, partial, blocks, score, project, eps, norm, group, parts, 
 
 @triton.jit
 def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.constexpr,
-                   TOP: tl.constexpr, CHUNK: tl.constexpr, BN: tl.constexpr):
+                   TOP: tl.constexpr, CHUNK: tl.constexpr, BN: tl.constexpr,
+                   Slots=None, N=0, W=1):
     row = tl.program_id(0)
-    pos = row + prefix
+    pos = row + prefix if Slots is None else row % W + prefix
     head = tl.arange(0, H)
     d = tl.arange(0, D)
     qoffs = (row * H + head[:, None]) * D + d[None, :]
@@ -147,6 +148,8 @@ def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.con
         else:
             tokens = offsets
         valid = tokens <= pos
+        if Slots is not None:
+            tokens = tl.load(Slots + row // W * N + tokens, valid, 0).to(tl.int64)
         v = tl.load(Values + tokens[:, None] * D + d[None, :], valid[:, None], 0)
         logits = tl.dot(q, tl.trans(v)) * (1.4426950408889634 / 16.0)
         logits = tl.where(valid[None, :], logits, -float("inf"))
@@ -159,10 +162,12 @@ def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.con
     tl.store(Output + qoffs, acc / total[:, None])
 
 
-def attend(q, values, blocks, prefix):
+def attend(q, values, blocks, prefix, *, slots=None):
     output = torch.empty_like(q)
+    length = slots.size(1) if slots is not None else 0
+    width = length - prefix if slots is not None else 1
     _attend_kernel[(q.size(0),)](q, values, blocks, output, prefix, 32, 256, 512, 4, 32,
-                                 num_warps=4, num_stages=1)
+                                 slots, length, width, num_warps=4, num_stages=1)
     return output
 
 

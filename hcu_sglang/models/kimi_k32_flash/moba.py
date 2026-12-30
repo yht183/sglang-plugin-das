@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 from torch import nn
 
@@ -188,6 +190,11 @@ class KimiK32MoBA(nn.Module):
         self.history = {} if draft else None
         self.benchmark = benchmark_mode()
         self.fast = fast_prefill() and not draft
+        self.paged_prefill = (
+            self.fast and os.getenv("HCU_K32_PAGED_MOBA") == "1"
+            and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
+                        "gcnArchName", "").startswith("gfx936")
+        )
         self.pool_ready = False
         self.generator = None
         self.seed = 6400 + layer_id + 100 * int(draft)
@@ -244,23 +251,31 @@ class KimiK32MoBA(nn.Module):
         local = x[lo:hi]
         q = self._rotate(self._query(local))
         table = get_req_to_token_pool().req_to_token
-        requests = batch.req_pool_indices_cpu
-        if requests is None:
-            requests = batch.req_pool_indices.tolist()
-        contexts = []
-        start = 0
-        for req, width, prefix in zip(requests, widths, prefixes):
-            end = start + width
-            left, right = max(start, lo), min(end, hi)
-            if left < right:
-                keys, vals = k[start:right, 0], values[start:right, 0]
-                if prefix:
-                    slots = table[int(req), :prefix].long()
-                    keys = torch.cat((k_cache[slots, 0], keys))
-                    vals = torch.cat((v_cache[slots, 0], vals))
-                contexts.append(_prefill_attention(q[left - lo:right - lo], keys, vals))
-            start = end
-        context = contexts[0] if len(contexts) == 1 else torch.cat(contexts)
+        context = None
+        if self.paged_prefill and self.chunk == 4 and self.topk == 512:
+            from .paged_moba import paged_context
+
+            context = paged_context(
+                q, k_cache, v_cache, table, batch.req_pool_indices, widths, prefixes, lo, hi, _routing_values,
+            )
+        if context is None:
+            requests = batch.req_pool_indices_cpu
+            if requests is None:
+                requests = batch.req_pool_indices.tolist()
+            contexts = []
+            start = 0
+            for req, width, prefix in zip(requests, widths, prefixes):
+                end = start + width
+                left, right = max(start, lo), min(end, hi)
+                if left < right:
+                    keys, vals = k[start:right, 0], values[start:right, 0]
+                    if prefix:
+                        slots = table[int(req), :prefix].long()
+                        keys = torch.cat((k_cache[slots, 0], keys))
+                        vals = torch.cat((v_cache[slots, 0], vals))
+                    contexts.append(_prefill_attention(q[left - lo:right - lo], keys, vals))
+                start = end
+            context = contexts[0] if len(contexts) == 1 else torch.cat(contexts)
         output = self._project(local, context)
         if stride == total:
             return output

@@ -14,6 +14,35 @@ class K32RoutingTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(1234)
 
+    def test_paged_moba(self):
+        from hcu_sglang.models.kimi_k32_flash.moba import _prefill_attention, _routing_values
+        from hcu_sglang.models.kimi_k32_flash.paged_moba import _pool, _spans, paged_context
+
+        self.assertIsNone(_spans([80], [2047], 0, 80))
+        self.assertIsNone(_spans([80], [262112], 0, 80))
+        self.assertIsNone(_spans([8000], [0], 4000, 8000))
+        for batch, width, length, skip in ((6, 80, 8000, 0), (4, 320, 32000, 0),
+                                            (1, 1280, 128000, 0), (3, 83, 8211, 21)):
+            keys = torch.randn(batch * length, 1, 256, dtype=torch.bfloat16, device="cuda")
+            values = torch.randn_like(keys)
+            table = torch.randperm(batch * length, dtype=torch.int32, device="cuda").view(batch, length)
+            requests = torch.arange(batch - 1, -1, -1, device="cuda")
+            slots = table.index_select(0, requests)
+            columns = (length - 1) // 4
+            pooled = keys[slots[:, :4 * columns], 0].view(batch, columns, 4, 256).mean(2, dtype=torch.float32)
+            expected = _routing_values(pooled, query=False)
+            torch.testing.assert_close(_pool(keys, slots), expected, rtol=0, atol=0)
+            hi = batch * width - skip
+            q = torch.randn(hi - skip, 32, 256, device="cuda", dtype=keys.dtype)
+            actual = paged_context(q, keys, values, table, requests, [width] * batch,
+                                   [length - width] * batch, skip, hi, _routing_values)
+            parts = []
+            for i in range(batch):
+                left, right = max(skip, i * width), min(hi, (i + 1) * width)
+                selected = slots[i, :length - width + right - i * width]
+                parts.append(_prefill_attention(q[left - skip:right - skip], keys[selected, 0], values[selected, 0]))
+            torch.testing.assert_close(actual, torch.cat(parts), rtol=0, atol=0)
+
     def test_conv_prefill(self):
         from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
 
