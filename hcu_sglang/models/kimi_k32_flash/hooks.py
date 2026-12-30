@@ -154,6 +154,21 @@ def around_kimi_k3_get_image_feature(original, self, *args, **kwargs):
         kimi_k3.is_cuda = previous
 
 
+def around_kimi_k3_gpu_preprocess(original, self, *args, **kwargs):
+    if not _is_hcu():
+        return original(self, *args, **kwargs)
+    import sglang.srt.multimodal.processors.kimi_k3 as kimi_k3_proc
+
+    if not hasattr(kimi_k3_proc, "is_cuda"):
+        return original(self, *args, **kwargs)
+    previous = kimi_k3_proc.is_cuda
+    kimi_k3_proc.is_cuda = lambda: False
+    try:
+        return original(self, *args, **kwargs)
+    finally:
+        kimi_k3_proc.is_cuda = previous
+
+
 # ---------------------------------------------------------------------
 # models/kimi_k3_vl.py: dynamic Rope2DPosEmb extension for large images
 # ---------------------------------------------------------------------
@@ -344,6 +359,11 @@ def register_hooks() -> None:
             "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration."
             "get_image_feature",
             around_kimi_k3_get_image_feature,
+        ),
+        (
+            "sglang.srt.multimodal.processors.kimi_k3."
+            "KimiK3GPUProcessorWrapper._gpu_preprocess",
+            around_kimi_k3_gpu_preprocess,
         ),
         (
             "sglang.srt.models.kimi_k3_vl.Rope2DPosEmbRepeated.get_freqs_cis",
