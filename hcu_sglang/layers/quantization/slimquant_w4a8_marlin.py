@@ -23,6 +23,7 @@ from typing import Dict, Iterable, List, Mapping, Optional
 
 import torch
 import torch.nn.functional as F
+import triton
 import triton.language as tl
 from torch.nn.parameter import Parameter
 
@@ -70,7 +71,7 @@ logger = logging.getLogger(__name__)
 
 W4A8_TPMOE_BACKEND_ENV = "SGLANG_W4A8_TPMOE_BACKEND"
 W4A8_TPMOE_FUSED_ACT_QUANT = (
-    os.environ.get("SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT", "0") == "1"
+    os.environ.get("SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT", "1") == "1"
 )
 
 _lmslim_w4a8_marlin_available = False
@@ -596,6 +597,44 @@ def _adjust_w4a8_triton_block_config(config: dict, *, n: int, k: int) -> dict:
     return cfg
 
 
+@triton.jit
+def _w4a8_tpmoe_fused_reduce_kernel(
+    c_ptr, ids_ptr, emap_ptr, out_ptr, shared_ptr,
+    stride_ct, stride_ck, stride_it, stride_ik, stride_ot, stride_st,
+    emap_size, top_k: tl.constexpr, N: tl.constexpr, rs,
+    HAS_EMAP: tl.constexpr, HAS_SHARED: tl.constexpr, BN: tl.constexpr,
+):
+    t = tl.program_id(0)
+    pn = tl.program_id(1)
+    offs_n = pn * BN + tl.arange(0, BN)
+    n_mask = offs_n < N
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for k in range(0, top_k):
+        if HAS_EMAP:
+            gid = tl.load(ids_ptr + t * stride_it + k * stride_ik)
+            in_range = (gid >= 0) & (gid < emap_size)
+            le = tl.load(emap_ptr + gid, mask=in_range, other=-1)
+            valid = le >= 0
+            v = tl.load(c_ptr + t * stride_ct + k * stride_ck + offs_n, mask=n_mask & valid, other=0.0).to(tl.float32)
+            acc += v
+        else:
+            v = tl.load(c_ptr + t * stride_ct + k * stride_ck + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+            acc += v
+    acc = acc * rs
+    if HAS_SHARED:
+        sv = tl.load(shared_ptr + t * stride_st + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+        acc = acc + sv
+    tl.store(out_ptr + t * stride_ot + offs_n, acc.to(out_ptr.dtype.element_ty), mask=n_mask)
+
+
+def _w4a8_tpmoe_reduce_supported(token_count, top_k, n2, expert_map):
+    if token_count <= 0 or not (1 <= top_k <= 64) or not (1 <= n2 <= 65536):
+        return False
+    if expert_map is not None and (expert_map.ndim != 1 or expert_map.dtype not in (torch.int32, torch.int64)):
+        return False
+    return True
+
+
 def fused_experts_impl_w4a8_triton(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -647,6 +686,10 @@ def fused_experts_impl_w4a8_triton(
     )
     compute_type = tl.bfloat16 if hidden_states.dtype == torch.bfloat16 else tl.float16
     output = torch.empty_like(hidden_states)
+    use_fused_reduce = (
+        os.environ.get("SGLANG_W4A8_TPMOE_FUSED_REDUCE", "1") == "1"
+        and _w4a8_tpmoe_reduce_supported(num_tokens, top_k, n2, expert_map)
+    )
 
     for begin in range(0, num_tokens, chunk_size):
         end = min(begin + chunk_size, num_tokens)
@@ -751,13 +794,7 @@ def fused_experts_impl_w4a8_triton(
             qactivated, activated_scale = per_token_quant_int8(
                 activated.reshape(token_count * top_k, n1 // 2)
             )
-        if expert_map is not None:
-            # The EP align only schedules this rank's slots, so the second
-            # GEMM never writes the rows of slots routed to other ranks.
-            # cache1 is dead by now and cache3 overlaps its prefix, so it is
-            # safe to zero cache3 here; the reduce below then sums only the
-            # local contributions, matching the marlin backend's masked
-            # op.moe_sum reduce.
+        if expert_map is not None and not use_fused_reduce:
             cache3.zero_()
         w4a8_triton.invoke_fused_moe_kernel_w4a8(
             qactivated,
@@ -775,10 +812,36 @@ def fused_experts_impl_w4a8_triton(
             config2,
             compute_type=compute_type,
         )
-        reduced = cache3.sum(dim=1).mul_(routed_scaling_factor)
-        if shared_output is not None:
-            reduced.add_(shared_output[begin:end])
-        output[begin:end].copy_(reduced)
+        if use_fused_reduce:
+            out_slice = output[begin:end]
+            emap_c = expert_map.contiguous() if expert_map is not None else current_ids
+            shared_c = shared_output[begin:end] if shared_output is not None else out_slice
+            _w4a8_tpmoe_fused_reduce_kernel[(token_count, triton.cdiv(n2, 512))](
+                cache3,
+                current_ids,
+                emap_c,
+                out_slice,
+                shared_c,
+                cache3.stride(0),
+                cache3.stride(1),
+                current_ids.stride(0),
+                current_ids.stride(1),
+                out_slice.stride(0),
+                shared_c.stride(0),
+                emap_c.numel() if expert_map is not None else 1,
+                top_k=top_k,
+                N=n2,
+                rs=float(routed_scaling_factor),
+                HAS_EMAP=expert_map is not None,
+                HAS_SHARED=shared_output is not None,
+                BN=512,
+                num_warps=4,
+            )
+        else:
+            reduced = cache3.sum(dim=1).mul_(routed_scaling_factor)
+            if shared_output is not None:
+                reduced.add_(shared_output[begin:end])
+            output[begin:end].copy_(reduced)
 
     return output
 

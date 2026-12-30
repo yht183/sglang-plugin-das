@@ -61,66 +61,93 @@ class OwnedModelRegistryTests(unittest.TestCase):
         self.modules.start()
         self.addCleanup(self.modules.stop)
         self.registry = SimpleNamespace(models={})
-        self.registry.register = Mock(side_effect=self.install_family)
+        self.registry.get_supported_archs = lambda: list(self.registry.models)
         self.original = Mock(return_value=(object(), "resolved"))
-
-    def install_family(self, package, *, overwrite, strict):
+        self.import_calls = []
+        self.entry_classes = {}
         for candidate, prefix, names in R._FAMILIES.values():
-            if candidate == package:
-                self.registry.models.update({name: type(name, (), {"__module__": prefix + "model"}) for name in names})
+            self.entry_classes[candidate] = [
+                type(name, (), {"__module__": prefix + "model"}) for name in names
+            ]
+        self.import_patch = patch("importlib.import_module", side_effect=self.import_module)
+        self.import_module_mock = self.import_patch.start()
+        self.addCleanup(self.import_patch.stop)
+
+    def import_module(self, package):
+        self.import_calls.append(package)
+        if package not in self.entry_classes:
+            raise ModuleNotFoundError(package)
+        return SimpleNamespace(EntryClass=self.entry_classes[package])
 
     def resolve(self, architectures):
         return R.around_resolve_model_cls(self.original, self.registry, architectures)
 
-    def test_glm_resolution_uses_strict_formal_registry_and_is_idempotent(self):
+    def test_glm_resolution_uses_formal_entries_and_is_idempotent(self):
         result = self.resolve("Glm5NextForCausalLM")
         self.assertIs(result, self.original.return_value)
-        self.registry.register.assert_called_once_with("hcu_sglang.models.glm5_next.entries", overwrite=True, strict=True)
+        self.assertEqual(self.import_calls, ["hcu_sglang.models.glm5_next.entries"])
+        self.assertTrue(
+            self.registry.models["Glm5NextForCausalLM"].__module__.startswith(
+                "hcu_sglang.models.glm5_next."
+            )
+        )
         self.resolve(["Glm5NextForConditionalGenerationNextN"])
-        self.assertEqual(self.registry.register.call_count, 1)
+        self.assertEqual(len(self.import_calls), 1)
         self.original.assert_called_with(self.registry, ["Glm5NextForConditionalGenerationNextN"])
 
     def test_muse_and_glm_load_only_the_requested_family(self):
         for name, family in [("MuseSparkForConditionalGeneration", "muse_spark"), ("Glm5NextForCausalLMNextN", "glm5_next")]:
             with self.subTest(architecture=name):
                 self.registry.models.clear()
-                self.registry.register.reset_mock()
+                self.import_calls.clear()
                 self.resolve([name])
-                self.registry.register.assert_called_once_with(R._FAMILIES[family][0], overwrite=True, strict=True)
+                self.assertEqual(self.import_calls, [R._FAMILIES[family][0]])
+                self.assertEqual(set(self.registry.models), set(R._FAMILIES[family][2]))
 
     def test_non_hcu_and_unrelated_models_do_not_load_owned_families(self):
         self.detection.is_hcu.return_value = False
         self.resolve("Glm5NextForCausalLM")
         self.detection.is_hcu.return_value = True
         self.resolve(["Qwen3ForCausalLM"])
-        self.registry.register.assert_not_called()
+        self.assertEqual(self.import_calls, [])
         self.assertEqual(self.original.call_count, 2)
 
     def test_missing_dependency_propagates_and_does_not_fall_back(self):
         error = ModuleNotFoundError("GLM communicator dependency missing")
-        self.registry.register.side_effect = error
+        self.import_module_mock.side_effect = error
         with self.assertRaises(ModuleNotFoundError) as raised:
             self.resolve(["Glm5NextForCausalLM"])
         self.assertIs(raised.exception, error)
         self.original.assert_not_called()
-        self.registry.register.side_effect = self.install_family
+        self.import_module_mock.side_effect = self.import_module
+        self.import_calls.clear()
         self.resolve("Glm5NextForCausalLM")
-        self.assertEqual(self.registry.register.call_count, 2)
+        self.assertEqual(self.import_calls, ["hcu_sglang.models.glm5_next.entries"])
 
     def test_disabled_or_missing_entry_cannot_select_official_implementation(self):
         self.registry.models["Glm5NextForCausalLM"] = type("Glm5NextForCausalLM", (), {"__module__": "sglang.srt.models.glm5_next"})
-        self.registry.register.side_effect = None
+        self.entry_classes["hcu_sglang.models.glm5_next.entries"] = []
         with self.assertRaisesRegex(RuntimeError, "was not registered"):
             self.resolve("Glm5NextForCausalLM")
         self.original.assert_not_called()
 
-    def test_registration_uses_public_hook_and_keeps_non_hcu_untouched(self):
+    def test_registration_uses_public_hooks_and_keeps_non_hcu_untouched(self):
         hooks = ModuleType("sglang.srt.plugins.hook_registry")
         hooks.HookRegistry = SimpleNamespace(register=Mock())
         hooks.HookType = SimpleNamespace(AROUND=object())
         with patch.dict(sys.modules, {hooks.__name__: hooks}):
             R.register_hooks()
-            hooks.HookRegistry.register.assert_called_once_with("sglang.srt.models.registry._ModelRegistry.resolve_model_cls", R.around_resolve_model_cls, hooks.HookType.AROUND)
+            self.assertEqual(hooks.HookRegistry.register.call_count, 2)
+            hooks.HookRegistry.register.assert_any_call(
+                "sglang.srt.models.registry._ModelRegistry.resolve_model_cls",
+                R.around_resolve_model_cls,
+                hooks.HookType.AROUND,
+            )
+            hooks.HookRegistry.register.assert_any_call(
+                "sglang.srt.models.registry._ModelRegistry.is_arch_supported",
+                R.around_is_arch_supported,
+                hooks.HookType.AROUND,
+            )
             hooks.HookRegistry.register.reset_mock()
             self.detection.is_hcu.return_value = False
             R.register_hooks()

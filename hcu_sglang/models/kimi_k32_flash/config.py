@@ -1,98 +1,144 @@
-# SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
+
+from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.kimi_k3 import KimiK3Config, KimiK3VisionConfig
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
-from sglang.srt.configs.mamba_utils import (
-    KimiLinearCacheParams,
-    KimiLinearStateShape,
-    mamba2_state_dtype,
-)
+from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
 from sglang.srt.runtime_context import linear_attn_tp_size
-
-from transformers import PretrainedConfig
-
-from . import DRAFT_TYPE, MODEL_TYPE, NUM_SPEC_TOKENS
-from .serving import benchmark_mode
-
-
-class KimiK32FlashDraftConfig(PretrainedConfig):
-    model_type = DRAFT_TYPE
 
 
 class KimiK32FlashTextConfig(KimiLinearConfig):
     model_type = "kimi_k32_flash_text"
 
-    def __init__(self, linear_attn_config=None, moba_config=None, **kwargs):
-        kwargs.setdefault("model_type", self.model_type)
-        kwargs.setdefault("head_dim", 256)
-        kwargs.setdefault("v_head_dim", 256)
-        kwargs.setdefault("num_key_value_heads", 1)
-        kwargs.setdefault("latent_moe_use_norm", True)
-        kwargs.setdefault("hidden_act", "silu")
-        super().__init__(linear_attn_config=linear_attn_config, **kwargs)
-        self.moba_config = dict(moba_config or {})
-        if linear_attn_config is not None:
-            if (
-                self.num_hidden_layers != 45 or self.num_attention_heads != 32
-                or self.num_experts != 576 or self.num_experts_per_token != 16
-                or self.hidden_size != 4352 or self.routed_expert_hidden_size != 2048
-                or self.moe_intermediate_size != 2048 or self.num_shared_experts != 2
-                or self.attn_res_block_size != 8 or self.hidden_act != "silu"
-                or not self.latent_moe_use_norm or self.v_head_dim != 256
-            ):
-                raise ValueError("Unexpected K3.2 Flash model dimensions or residual layout")
-            required = dict(num_heads=64, head_dim=64, head_v_dim=128, latent_dim=960,
-                            short_conv_kernel_size=4, gate_lower_bound=-5.0)
-            if any(linear_attn_config.get(k) != v for k, v in required.items()):
-                raise ValueError("Expected K3.2 Flash KDA with 64 heads, K=64 and V=128")
-            if linear_attn_config["full_attn_layers"] != [6, 12, 18, 24, 30, 36, 42, 45]:
-                raise ValueError("Unexpected K3.2 Flash MoBA layer locations")
-            ids = list(linear_attn_config["kda_layers"]) + list(
-                linear_attn_config["full_attn_layers"]
-            )
-            if sorted(ids) != list(range(1, self.num_hidden_layers + 1)):
-                raise ValueError("K3.2 KDA and MoBA must partition layers 1..num_hidden_layers")
-            if self.dsa_config is not None or self.num_key_value_heads != 1 or self.head_dim != 256:
-                raise ValueError("K3.2 MoBA requires one shared 256-wide KV head")
-            if self.moba_config.get("block_size") != 4 or self.moba_config.get("topk") != 512:
-                raise ValueError("K3.2 MoBA requires block_size=4 and topk=512")
+    def __init__(
+        self,
+        hidden_act: str = "silu",
+        head_dim: int = 256,
+        num_key_value_heads: int = 1,
+        moba_config: dict | None = None,
+        attn_res_block_size: int = 8,
+        routed_expert_hidden_size: int = 2048,
+        **kwargs,
+    ):
+        kwargs.setdefault("hidden_act", hidden_act)
+        kwargs.setdefault("num_key_value_heads", num_key_value_heads)
+        kwargs.setdefault("attn_res_block_size", attn_res_block_size)
+        kwargs.setdefault("routed_expert_hidden_size", routed_expert_hidden_size)
+        super().__init__(**kwargs)
+        self.model_type = "kimi_k32_flash_text"
+        self.head_dim = head_dim
+        self.num_key_value_heads = num_key_value_heads
+        self.moba_config = dict(moba_config or {"block_size": 4, "topk": 512})
 
     @property
-    def is_mla(self):
-        return False
-
-    @property
-    def mamba2_cache_params(self):
-        cfg = self.linear_attn_config
-        heads, k, v = cfg["num_heads"], cfg["head_dim"], cfg["head_v_dim"]
-        tp = linear_attn_tp_size()
-        if heads % tp:
-            raise ValueError(f"K3.2 KDA cannot shard {heads} heads across TP={tp}")
-        groups = [heads * k, heads * k, heads * v]
-        kernel = cfg["short_conv_kernel_size"]
-        shape = KimiLinearStateShape(
-            conv=[(kernel - 1, sum(groups) // tp)],
-            temporal=(heads // tp, v, k),
-            num_heads=heads,
-            head_dim=v,
-            num_k_heads=heads,
-            head_k_dim=k,
-            conv_kernel=kernel,
-            num_spec=0 if benchmark_mode() == "prefill" else NUM_SPEC_TOKENS,
-            conv_shard_groups=groups,
-            num_k_heads_per_tp=heads // tp,
+    def mamba2_cache_params(self) -> KimiLinearCacheParams:
+        kda = self.linear_attn_config
+        head_k_dim = kda["head_dim"]
+        head_v_dim = kda.get("head_v_dim", head_k_dim)
+        shape = KimiLinearStateShape.create(
+            tp_world_size=linear_attn_tp_size(),
+            num_heads=kda["num_heads"],
+            head_dim=head_v_dim,
+            num_k_heads=kda["num_heads"],
+            head_k_dim=head_k_dim,
+            conv_kernel_size=kda["short_conv_kernel_size"],
         )
-        return KimiLinearCacheParams(
-            shape=shape, layers=self.linear_layer_ids, dtype=mamba2_state_dtype(self)
-        )
+        temporal = (shape.temporal[0], head_v_dim, head_k_dim)
+        if shape.temporal != temporal:
+            shape = replace(shape, temporal=temporal)
+        return KimiLinearCacheParams(shape=shape, layers=self.linear_layer_ids)
 
 
 class KimiK32FlashConfig(KimiK3Config):
-    model_type = MODEL_TYPE
-    sub_configs = {"text_config": KimiK32FlashTextConfig, "vision_config": KimiK3VisionConfig}
+    model_type = "kimi_k32_flash"
 
-    def __init__(self, text_config=None, **kwargs):
-        if text_config is None or isinstance(text_config, dict):
-            text_config = KimiK32FlashTextConfig(**(text_config or {}))
-        super().__init__(text_config=text_config, **kwargs)
+    def __init__(
+        self,
+        text_config: dict | KimiK32FlashTextConfig | None = None,
+        vision_config: dict | KimiK3VisionConfig | None = None,
+        ignore_index: int = -100,
+        media_placeholder_token_id: int = 163605,
+        pad_token_id: int = 163839,
+        image_placeholder: str = "<|kimi_image_placeholder|>",
+        **kwargs,
+    ):
+        if text_config is None:
+            tc = KimiK32FlashTextConfig()
+        elif isinstance(text_config, dict):
+            tc = KimiK32FlashTextConfig(**text_config)
+        elif isinstance(text_config, KimiK32FlashTextConfig):
+            tc = text_config
+        else:
+            tc = KimiK32FlashTextConfig(**text_config.to_dict())
+
+        if vision_config is None:
+            vc = KimiK3VisionConfig()
+        elif isinstance(vision_config, dict):
+            vc = KimiK3VisionConfig(**vision_config)
+        elif isinstance(vision_config, KimiK3VisionConfig):
+            vc = vision_config
+        else:
+            vc = KimiK3VisionConfig(**vision_config.to_dict())
+
+        super().__init__(
+            text_config=tc,
+            vision_config=vc,
+            ignore_index=ignore_index,
+            media_placeholder_token_id=media_placeholder_token_id,
+            pad_token_id=pad_token_id,
+            image_placeholder=image_placeholder,
+            **kwargs,
+        )
+        self.model_type = "kimi_k32_flash"
+
+
+def _around_parse(original, self, model, trust_remote_code, revision=None, **kwargs):
+    from transformers import PretrainedConfig
+
+    try:
+        raw, unused_kwargs = PretrainedConfig.get_config_dict(
+            model, revision=revision, **kwargs
+        )
+    except OSError:
+        return original(self, model, trust_remote_code, revision=revision, **kwargs)
+    model_type = raw.get("model_type") if isinstance(raw, dict) else None
+    if model_type not in ("kimi_k32_flash", "kimi_k32_flash_text"):
+        return original(self, model, trust_remote_code, revision=revision, **kwargs)
+    config_cls = (
+        KimiK32FlashTextConfig
+        if model_type == "kimi_k32_flash_text"
+        else KimiK32FlashConfig
+    )
+    config = config_cls.from_dict(raw, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
+_HOOKS_REGISTERED = False
+
+
+def register_hooks():
+    global _HOOKS_REGISTERED
+    if _HOOKS_REGISTERED:
+        return
+    _HOOKS_REGISTERED = True
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    for model_type, cls in (
+        ("kimi_k32_flash", KimiK32FlashConfig),
+        ("kimi_k32_flash_text", KimiK32FlashTextConfig),
+    ):
+        if model_type not in CONFIG_MAPPING:
+            AutoConfig.register(model_type, cls)
+
+    HookRegistry.register(
+        "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
+        _around_parse,
+        HookType.AROUND,
+    )
+    from hcu_sglang.models.kimi_k32_flash import hooks as k32_hooks
+
+    k32_hooks.register_hooks()

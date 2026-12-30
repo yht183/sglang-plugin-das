@@ -151,6 +151,55 @@ _BUILTIN_RECIPES = {
             "SGLANG_W4A8_TPMOE_BACKEND": "aiter",
         },
     },
+    "kimi-k32-flash-w4a8_decode_dp8ep8.yaml": {
+        "version": 1,
+        "name": "kimi-k32-flash-w4a8-decode-dp8ep8",
+        "hcu_archs": ["gfx936", "gfx938"],
+        "match": {
+            "family": "kimi_k32_flash_slimquant_w4a8",
+            "text_model_type": "kimi_k32_flash_text",
+            "hidden_size": 4352,
+            "num_experts": 576,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 45,
+            "num_experts_per_tok": 16,
+            "dtype": "bfloat16",
+            "quantization": [
+                None,
+                "slimquant_w4a8_marlin",
+                "slimquant_marlin",
+                "slimquant_w4a8",
+            ],
+            "pp_size": "1",
+            # Staging TP8 (EP1) and the target DP8EP8 deployment
+            # (tp=8, attn_dp=8, ep=8). Both use one 8-card node.
+            "match_any": [
+                {"tp_size": "8", "ep_size": "1"},
+                {"tp_size": "8", "ep_size": "8"},
+            ],
+        },
+        "auto": {
+            "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": {
+                "when": {"moe_a2a_backend": "deepep"},
+                "value": "256",
+            },
+        },
+        "env": {
+            # Fused KDA output RMSNorm+gate is precision-verified on gfx936
+            # (cos=0.9999986); HCU_KIMI32_FUSED_RMS_NORM_GATED=0 selects FP32 fallback.
+            "SGLANG_KDA_USE_HCU_OP": "1",
+            "SGLANG_USE_INT4_W4A8": "1",
+            "SGLANG_W4A8_TPMOE_BACKEND": "triton",
+            "SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT": "1",
+            "SGLANG_OPT_USE_JIT_KERNEL_FUSED_TOPK": "0",
+            "HCU_KIMI32_FUSED_RMS_NORM_GATED": "1",
+            # Performance switches reserved (explicit env overrides this):
+            # SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE=1,
+            # SGLANG_HCU_KIMI32_MOE_A2A=deepep (launch --moe-a2a-backend),
+            # --enable-dp-lm-head (shards the 1.4 GB bf16 lm_head over DP).
+            "SGLANG_USE_LIGHTOP_W4A8_MARLIN_MOE": "0",
+        },
+    },
     "kimi-k3-w4a8.yaml": {
         "version": 1,
         "name": "kimi-k3-w4a8",
@@ -343,6 +392,17 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
             and all(isinstance(spec, dict) and spec.get("quant_method") == "slimquant_w4a8"
                     for spec in (compression, quant) if spec is not None)):
         family = "kimi_k3_slimquant_w4a8"
+    elif (
+        config.get("model_type") == "kimi_k32_flash"
+        and architecture == "KimiK32FlashForConditionalGeneration"
+        and (compression or quant)
+        and all(
+            isinstance(spec, dict) and spec.get("quant_method") == "slimquant_w4a8"
+            for spec in (compression, quant)
+            if spec is not None
+        )
+    ):
+        family = "kimi_k32_flash_slimquant_w4a8"
     elif (config.get("model_type") == "qwen4_moe" and not quant
             and compression_method == "slimquant_w8a8"):
         family = "channel_int8"
@@ -366,8 +426,13 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "num_experts": text.get("num_experts"),
         "moe_intermediate_size": text.get("moe_intermediate_size"),
         "num_hidden_layers": text.get("num_hidden_layers"),
-        "num_experts_per_tok": text.get("num_experts_per_tok"),
+        "num_experts_per_tok": (
+            text.get("num_experts_per_tok")
+            if text.get("num_experts_per_tok") is not None
+            else text.get("num_experts_per_token")
+        ),
         "tp_size": args.get("tp_size", "1"),
+        "dp_size": args.get("dp_size", "1"),
         "attn_dp_size": args.get("attn_dp_size", "1"),
         "ep_size": args.get("ep_size", "1"),
         "pp_size": args.get("pp_size", "1"),
@@ -730,14 +795,16 @@ def _reexec(env: dict, argv: list[str]) -> None:
 
 _MODEL_FLAGS = ("--model-path", "--model")
 _PARALLEL_FLAGS = {
-    "--attention-data-parallel-size": "attn_dp_size",
-    "--tp": "tp_size", "--tensor-parallel-size": "tp_size",
-    "--ep": "ep_size", "--expert-parallel-size": "ep_size",
-    "--pp": "pp_size", "--pipeline-parallel-size": "pp_size",
+    "--tp": "tp_size", "--tp-size": "tp_size", "--tensor-parallel-size": "tp_size",
+    "--dp": "dp_size", "--dp-size": "dp_size", "--data-parallel-size": "dp_size",
+    "--attn-dp-size": "attn_dp_size", "--attention-data-parallel-size": "attn_dp_size",
+    "--ep": "ep_size", "--ep-size": "ep_size", "--expert-parallel-size": "ep_size",
+    "--pp": "pp_size", "--pp-size": "pp_size", "--pipeline-parallel-size": "pp_size",
 }
-# Flags that take a following value. Booleans such as --enable-dp-attention or
-# --ple-offload-embedding must NOT appear here: listing one makes the parser
-# swallow the next flag as its value.
+# Flags that take a following value. SGLang 1.0 removed --enable-dp-attention:
+# DP attention is --tp-size N --attn-dp-size N, while --dp-size N alone leaves
+# attn_dp_size=1. Boolean flags such as --ple-offload-embedding must NOT appear
+# here: listing one makes the parser swallow the next flag as its value.
 _VALUE_KEYS = (
     "tp_size", "attn_dp_size", "dp_size", "ep_size", "pp_size", "moe_a2a_backend", "deepep_mode",
     "disaggregation_mode", "disaggregation_transfer_backend",

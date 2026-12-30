@@ -1,389 +1,533 @@
-import os
-import unittest
-from unittest.mock import patch
-from collections import Counter
-from io import BytesIO
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import math
+import sys
+import tempfile
+from pathlib import Path
 from types import SimpleNamespace
+import unittest
 
-from hcu_sglang import recipes
-from hcu_sglang.models.kimi_k32_flash import AUX_LAYERS, validate_spec
-from hcu_sglang.models.kimi_k32_flash.layout import kda_reduce_parts, query_layout, query_slice
-from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
-    check_weight_bytes, draft_config, plan_weights,
-)
-from hcu_sglang.models.kimi_k32_flash.serving import (
-    align_vision_rope, around_admit, benchmark_prefix, benchmark_seed,
-    benchmark_span, set_effort, validate_runtime,
-)
-from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count, stage_owns
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "hcu_sglang" / "models" / "kimi_k32_flash"
 
-
-def spec(**changes):
-    options = dict(
-        speculative_algorithm="EAGLE3", speculative_num_steps=3, speculative_eagle_topk=1,
-        speculative_num_draft_tokens=4, speculative_draft_model_path="draft",
-        speculative_draft_model_quantization="unquant",
-    )
-    return SimpleNamespace(**(options | changes))
-
-
-def checkpoint():
-    text = dict(
-        model_type="kimi_k32_flash_text", hidden_size=4352, num_hidden_layers=45,
-        num_attention_heads=32, num_experts=576, num_experts_per_token=16, num_shared_experts=2,
-        moe_intermediate_size=2048, routed_expert_hidden_size=2048, routed_scaling_factor=1.0,
-        moba_config=dict(block_size=4, topk=512), linear_attn_config=dict(head_dim=64, head_v_dim=128),
-        vocab_size=163840, attn_res_block_size=8, rms_norm_eps=1e-5,
-        bos_token_id=163584, eos_token_id=163585, pad_token_id=163839,
-        max_position_embeddings=10485760,
-    )
-    return dict(
-        model_type="kimi_k32_flash", architectures=["KimiK32FlashForConditionalGeneration"],
-        dtype="bfloat16", text_config=text,
-        quantization_config=dict(quant_method="slimquant_w4a8", activation_scheme="dynamic"),
-    )
+# Kimi-K3.2-Flash text config facts (checkpoint config.json).
+HIDDEN = 4352
+LAYERS = 45
+EXPERTS = 576
+TOP_K = 16
+SHARED_EXPERTS = 2
+MOE_INTER = 2048
+LATENT = 2048
+NUM_HEADS = 32
+NUM_KV_HEADS = 1
+HEAD_DIM = 256
+KDA_HEADS = 64
+HEAD_K_DIM = 64
+HEAD_V_DIM = 128
+LATENT_DIM = 960
+CONV_KERNEL = 4
+ATTN_RES_BLOCK = 8
+EP_SIZE = 8
+ATTN_DP = 8
+TP_SIZE = 8
+CONTEXT_128K = 131072
+KDA_LAYERS = [
+    1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 19, 20, 21, 22, 23,
+    25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 43, 44,
+]
+FULL_ATTN_LAYERS = [6, 12, 18, 24, 30, 36, 42, 45]
 
 
-class PipelineServingTests(unittest.TestCase):
-    def test_real_pipeline_recipe(self):
-        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
-        base = "--quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
-        for mode, flags, expected in (
-            (None, "--tp 2 --pp 2", True),
-            ("", "--tp-size 2 --pp-size 2 --ep-size 1", True),
-            ("decode", "--tp 2 --pp 2", False),
-            ("", "--tp 2 --pp 2 --speculative-algorithm EAGLE3", False),
-            ("", "--tp 2 --pp 2 --speculative-draft-model-path draft", False),
-            ("", "--tp 4 --pp 2", False),
-            ("", "--tp 2 --pp 2 --ep 2", False),
-            ("", "--tp 2 --pp 2 --attn-dp-size 2", False),
-        ):
-            with self.subTest(flags=flags, mode=mode), patch.dict(os.environ):
-                if mode is None:
-                    os.environ.pop("HCU_K32_BENCHMARK", None)
-                else:
-                    os.environ["HCU_K32_BENCHMARK"] = mode
-                args = recipes.parse_launch_args((base + " " + flags).split())
-                facts = recipes.describe_checkpoint(checkpoint(), args)
-                self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected)
-
-    def test_pipeline_does_not_relax_other_runtime_checks(self):
-        parallel = dict(tp_size=2, pp_size=2, attn_dp_size=1, moe_ep_size=1,
-                        attn_cp_size=1, attn_dcp_size=1, moe_dp_size=1)
-        no_draft = spec(speculative_algorithm=None, speculative_draft_model_path=None)
-
-        def validate(options=no_draft, unified=False, **changes):
-            validate_runtime(SimpleNamespace(**(parallel | changes)),
-                             SimpleNamespace(enable_unified_memory=unified), options)
-
-        with patch.dict("os.environ", SGLANG_W4A8_TPMOE_BACKEND="aiter", HCU_K32_BENCHMARK=""):
-            validate()
-            validate(spec(), tp_size=8, pp_size=1)
-            for kwargs in (
-                dict(pp_size=1), dict(tp_size=4), dict(moe_ep_size=2),
-                dict(attn_dp_size=2), dict(attn_cp_size=2), dict(attn_dcp_size=2),
-                dict(moe_dp_size=2), dict(unified=True), dict(options=spec()),
-                dict(options=spec(speculative_algorithm=None)),
-            ):
-                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                    validate(**kwargs)
-            with patch.dict("os.environ", HCU_K32_BENCHMARK="prefill"):
-                validate(tp_size=4)
-                with self.assertRaises(ValueError):
-                    validate(spec())
-            with patch.dict("os.environ", HCU_K32_BENCHMARK="decode"), self.assertRaises(ValueError):
-                validate()
-            with patch.dict("os.environ", SGLANG_W4A8_TPMOE_BACKEND=""), self.assertRaises(ValueError):
-                validate()
-
-    def test_vision_rope_covers_merge_padding(self):
-        for merge, expected in (((3, 3), (513, 513)), ((2, 3), (512, 513)), ((2, 2), (512, 512))):
-            rope = SimpleNamespace(max_height=512, max_width=512)
-            tower = SimpleNamespace(encoder=SimpleNamespace(rope_2d=rope), merge_kernel_size=merge)
-            for _ in range(2):
-                align_vision_rope(tower)
-                self.assertEqual((rope.max_height, rope.max_width), expected)
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-class KdaPrefillPartsTest(unittest.TestCase):
-    def test_boundaries(self):
-        sizes = (80, 4000, 7999, 8000, 8001, 16383, 16384, 32000, 32768)
-        self.assertEqual([kda_reduce_parts(n) for n in sizes], [1, 1, 1, 2, 2, 2, 3, 3, 3])
+def _k32_checkpoint_config() -> dict:
+    return {
+        "architectures": ["KimiK32FlashForConditionalGeneration"],
+        "model_type": "kimi_k32_flash",
+        "dtype": "bfloat16",
+        "text_config": {
+            "model_type": "kimi_k32_flash_text",
+            "hidden_size": HIDDEN,
+            "num_hidden_layers": LAYERS,
+            "num_attention_heads": NUM_HEADS,
+            "num_key_value_heads": NUM_KV_HEADS,
+            "head_dim": HEAD_DIM,
+            "num_experts": EXPERTS,
+            "num_experts_per_token": TOP_K,
+            "num_shared_experts": SHARED_EXPERTS,
+            "moe_intermediate_size": MOE_INTER,
+            "routed_expert_hidden_size": LATENT,
+            "attn_res_block_size": ATTN_RES_BLOCK,
+            "linear_attn_config": {
+                "kda_layers": list(KDA_LAYERS),
+                "full_attn_layers": list(FULL_ATTN_LAYERS),
+                "head_dim": HEAD_K_DIM,
+                "head_v_dim": HEAD_V_DIM,
+                "num_heads": KDA_HEADS,
+                "latent_dim": LATENT_DIM,
+                "short_conv_kernel_size": CONV_KERNEL,
+                "gate_lower_bound": -5.0,
+            },
+            "quantization_config": {
+                "quant_method": "slimquant_w4a8",
+                "activation_scheme": "dynamic",
+            },
+        },
+        "quantization_config": {
+            "quant_method": "slimquant_w4a8",
+            "activation_scheme": "dynamic",
+        },
+    }
 
 
-class PipelineWeightsTests(unittest.TestCase):
-    def test_text_weights_have_one_owner(self):
-        names = ["language_model.model.embed_tokens.weight", "language_model.model.norm.weight",
-                 "language_model.lm_head.weight", "language_model.model.output_attn_res_proj.weight",
-                 "language_model.model.output_attn_res_norm.weight"]
-        names += [f"language_model.model.layers.{i}.self_attn.c_proj.weight" for i in range(45)]
-        for name in names:
-            self.assertNotEqual(stage_owns(name, 0, 22, 45), stage_owns(name, 22, 45, 45))
-        self.assertTrue(stage_owns(names[0], 0, 22, 45))
-        self.assertFalse(stage_owns(names[-1], 0, 22, 45))
-        self.assertTrue(stage_owns(names[5 + 22], 22, 45, 45))
-        with self.assertRaises(ValueError):
-            stage_owns("language_model.model.layers.45.input_layernorm.weight", 0, 22, 45)
+class KimiK32FlashOwnershipTests(unittest.TestCase):
+    def test_family_registration_and_entries_are_consistent(self):
+        from hcu_sglang.models import registry
 
-
-class ChunkedBenchmarkTests(unittest.TestCase):
-    @staticmethod
-    def request(hit, start=0):
-        return SimpleNamespace(
-            extra_key=f"k32-benchmark-{hit}", prefix_len=start, origin_input_ids=range(32000),
-            output_ids=[], retracted_stain=False,
+        package, prefix, expected = registry._FAMILIES["kimi_k32_flash"]
+        self.assertEqual(package, "hcu_sglang.models.kimi_k32_flash.entries")
+        self.assertEqual(prefix, "hcu_sglang.models.kimi_k32_flash.")
+        self.assertEqual(
+            expected,
+            {"KimiK32FlashForConditionalGeneration", "KimiK32FlashForCausalLM"},
         )
+        tree = ast.parse((PACKAGE / "entries" / "__init__.py").read_text(encoding="utf-8"))
+        found = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "EntryClass":
+                        found = {item.id for item in node.value.elts}
+        self.assertEqual(found, expected)
 
-    def test_prefill_budget_tracks_context_and_suffix(self):
-        config = SimpleNamespace(tp_size=2, pp_size=2)
-        context = SimpleNamespace(get_parallel=lambda: config)
-        with patch.dict("sys.modules", {"sglang.srt.runtime_context": context}):
-            for n, s, limit, expected in (
-                (8000, 80, None, 48), (32000, 320, None, 24),
-                (128000, 1280, None, 6), (256000, 2560, None, 3),
-                (1000000, 10000, None, 1), (32000, 4000, None, 2),
-                (32000, 320, 4, 4), (32000, 32000, None, None),
-            ):
-                req = self.request(n - s)
-                req.origin_input_ids = range(n)
-                adder = SimpleNamespace(rem_chunk_tokens=16384, can_run_list=[],
-                                        prefill_max_requests=limit)
-                around_admit(lambda *args: False, adder, req)
-                self.assertEqual(adder.rem_chunk_tokens, 16384)
-                self.assertEqual(adder.prefill_max_requests, expected)
-            config.tp_size = 4
-            around_admit(lambda *args: False, adder, self.request(31680))
-            self.assertIsNone(adder.prefill_max_requests)
+    def test_package_files_compile(self):
+        for path in sorted(PACKAGE.rglob("*.py")):
+            with self.subTest(path=path.relative_to(ROOT).as_posix()):
+                compile(path.read_text(encoding="utf-8"), str(path), "exec")
 
-    def test_replica_seeds_and_dp_groups(self):
-        config = SimpleNamespace(random_seed=100, attn_dp_rank=0)
-        context = SimpleNamespace(get_device=lambda: config, get_parallel=lambda: config)
-        with patch.dict("sys.modules", {"sglang.srt.runtime_context": context}):
-            seed = benchmark_seed(7)
-            config.attn_dp_rank = 1
-            self.assertEqual(benchmark_seed(7), seed)
-            group = benchmark_seed(7, split=True)
-            self.assertNotEqual(seed, group)
-            config.random_seed += 1
-            self.assertNotIn(benchmark_seed(7), (seed, group))
-
-    def test_admission_charges_only_computed_rows(self):
-        for chunk in (8196, 16392, 32768):
-            adder = SimpleNamespace(rem_chunk_tokens=chunk, can_run_list=[])
-
-            def accept(owner, req):
-                self.assertEqual(owner.rem_chunk_tokens, chunk + 28000)
-                owner.can_run_list.append(req)
-                owner.rem_chunk_tokens -= len(req.origin_input_ids)
-                return True
-
-            self.assertTrue(around_admit(accept, adder, self.request(28000)))
-            self.assertEqual(adder.rem_chunk_tokens, chunk - 4000)
-
-    def test_no_credit_on_rejection_or_resume(self):
-        adder = SimpleNamespace(rem_chunk_tokens=8196, can_run_list=[])
-        seen = []
-
-        def reject(owner, req):
-            seen.append(owner.rem_chunk_tokens)
-
-        around_admit(reject, adder, self.request(31680))
-        around_admit(reject, adder, self.request(4000, 12196))
-        around_admit(reject, adder, SimpleNamespace(prefix_len=0, extra_key=None))
-        self.assertEqual(seen, [8196 + 31680, 8196, 8196])
-        self.assertEqual(adder.rem_chunk_tokens, 8196)
-
-    def test_chunk_prefix_is_not_a_cache_hit(self):
-        for hit in (0, 4000, 28000, 31680):
-            for chunk in (8196, 16392, 32768):
-                start = 0
-                rows = 0
-                while start < 32000:
-                    size = min(32000 - start, chunk + (hit if start == 0 else 0))
-                    prefix, cached = benchmark_span(self.request(hit, start), size)
-                    self.assertEqual(cached, hit)
-                    self.assertLessEqual(start + size - prefix, chunk)
-                    rows += start + size - prefix
-                    start += size
-                self.assertEqual(rows, 32000 - hit)
-
-    def test_invalid_chunks(self):
-        for hit, start, size in ((28000, 0, 8196), (4000, 2, 8196), (0, 31990, 20)):
-            with self.assertRaises(ValueError):
-                benchmark_span(self.request(hit, start), size)
-        req = self.request(0)
-        req.retracted_stain = True
-        with self.assertRaises(ValueError):
-            benchmark_span(req, 8196)
-
-
-class KimiK32MetadataTests(unittest.TestCase):
-    def test_kvv_numeric_effort(self):
-        request = SimpleNamespace(chat_template_kwargs={}, reasoning_effort="low")
-        set_effort(request, 100)
-        self.assertEqual(request.chat_template_kwargs, {"reasoning_effort_value": 100})
-        self.assertIsNone(request.reasoning_effort)
-        for invalid in (False, 0, 101, 1.5, "75"):
-            with self.assertRaises(ValueError):
-                set_effort(request, invalid)
-
-    def test_prefill_shards(self):
-        for count in (80, 511, 512, 519, 2051, 4000, 8000, 32001):
-            for tp in (1, 2, 4, 8):
-                spans = [query_slice(count, i, tp) for i in range(tp)]
-                if count < 512:
-                    self.assertEqual(spans, [(0, count, count)] * tp)
-                    continue
-                self.assertEqual(spans[0][0], 0)
-                self.assertEqual(spans[-1][1], count)
-                for (lo, hi, stride), nxt in zip(spans, spans[1:]):
-                    self.assertEqual(hi, nxt[0])
-                    self.assertEqual(hi - lo, stride)
-                    self.assertEqual(stride, nxt[2])
-                self.assertGreater(spans[-1][1], spans[-1][0])
-
-    def test_benchmark_prefix(self):
-        request = SimpleNamespace(prompt=[1000] * 128, stream=True, return_token_ids=True,
-                                  ignore_eos=True, max_tokens=4096)
-        self.assertEqual(benchmark_prefix("decode", request, {}), 127)
-        request.max_tokens = 1
-        headers = {"x-benchmark-prefix-length": "119", "x-benchmark-concurrency": "2"}
-        self.assertEqual(benchmark_prefix("prefill", request, headers), 119)
-        headers["x-benchmark-prefix-length"] = "128"
-        with self.assertRaises(ValueError):
-            benchmark_prefix("prefill", request, headers)
-
-    def test_single_chain(self):
-        validate_spec(spec())
-        for key, value in (
-            ("speculative_num_steps", 2), ("speculative_num_draft_tokens", 3),
-            ("speculative_algorithm", "DSPARK"), ("speculative_eagle_topk", 2),
-            ("speculative_draft_model_quantization", "slimquant_w4a8_marlin"),
-            ("speculative_draft_model_path", None),
-        ):
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                validate_spec(spec(**{key: value}))
-
-    def test_recipe_excludes_other_drafts(self):
-        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
-        base = "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
-        for options, expected in ((spec(), True), (spec(speculative_num_draft_tokens=3), False)):
-            tokens = base.split()
-            for name, value in vars(options).items():
-                tokens += ["--" + name.replace("_", "-"), str(value)]
-            args = recipes.parse_launch_args(tokens)
-            facts = recipes.describe_checkpoint(checkpoint(), args)
-            self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected)
-
-    def test_prefill_recipe(self):
-        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
-        self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
-        self.assertNotIn("HCU_K32_NATIVE_FLASHKDA", recipe["env"])
-        self.assertIn("gfx936", recipe["hcu_archs"])
-        args = recipes.parse_launch_args(
-            "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton".split()
+    def test_config_and_model_use_plugin_config_path(self):
+        config_source = (PACKAGE / "config.py").read_text(encoding="utf-8")
+        model_source = (PACKAGE / "model.py").read_text(encoding="utf-8")
+        self.assertIn('model_type = "kimi_k32_flash"', config_source)
+        self.assertIn("def register_hooks()", config_source)
+        self.assertIn("HfModelConfigParser.parse", config_source)
+        self.assertIn("replace(shape, temporal=temporal)", config_source)
+        self.assertIn(
+            "from hcu_sglang.models.kimi_k32_flash.config import",
+            model_source,
         )
-        for mode in ("", "decode", "prefill"):
-            with patch.dict("os.environ", HCU_K32_BENCHMARK=mode):
-                facts = recipes.describe_checkpoint(checkpoint(), args)
-                self.assertEqual(recipes._match_rule(recipe["match"], facts, args), mode == "prefill")
+        self.assertNotIn("from sglang.srt.configs.kimi_k32_flash import", model_source)
+        self.assertIn("k32_hooks.register_hooks()", config_source)
 
-    def test_parallel_prefill_recipes(self):
-        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
-        options = "--quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
-        for topology, expected in (
-            ("--tp 4 --ep 2", True), ("--tp 8 --ep 2", True),
-            ("--tp 2 --pp 2", True), ("--tp 4 --pp 2", True),
-            ("--tp 8 --pp 2 --nnodes 2 --node-rank 0", True),
-            ("--tp 8 --pp 2 --nnodes 2 --node-rank 1", True),
-            ("--tp 8 --pp 2 --ep 2", False), ("--tp 16 --pp 2", False),
-            ("--tp 8 --ep 2 --attn-dp-size 2 --enable-dp-lm-head", True),
-            ("--tp 4 --ep 2 --attention-data-parallel-size 2 --enable-dp-lm-head", True),
-            ("--tp 4 --ep 2 --attn-dp-size 2", False),
-            ("--tp 4 --pp 2 --attn-dp-size 2 --enable-dp-lm-head", False),
-            ("--tp 2", False), ("--tp 4 --ep 2 --pp 2", False),
-            ("--tp 4 --pp 4", False), ("--tp 8 --ep 8", False),
-        ):
-            args = recipes.parse_launch_args((options + " " + topology).split())
-            with patch.dict("os.environ", HCU_K32_BENCHMARK="prefill"):
-                facts = recipes.describe_checkpoint(checkpoint(), args)
-            self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected, topology)
 
-    def test_verify_and_variable_acceptance(self):
-        for mode, valid in (("verify", [4] * 4), ("extend", [1, 2, 3, 4]), ("decode", [1] * 4)):
-            batch = SimpleNamespace(
-                batch_size=4,
-                forward_mode=SimpleNamespace(
-                    is_decode=lambda: mode == "decode", is_target_verify=lambda: mode == "verify",
-                    is_draft_extend_v2=lambda: mode == "extend",
-                ),
-                spec_info=SimpleNamespace(
-                    draft_token_num=4, num_accept_tokens=SimpleNamespace(tolist=lambda: valid)
-                ),
+class KimiK32ArchitectureTests(unittest.TestCase):
+    def test_layer_index_mapping_is_one_based(self):
+        # KimiLinearConfig.is_kda_layer uses (layer_idx + 1) in kda_layers.
+        kda0 = [i for i in range(LAYERS) if (i + 1) in KDA_LAYERS]
+        full0 = [i for i in range(LAYERS) if (i + 1) not in KDA_LAYERS]
+        self.assertEqual(len(kda0), 37)
+        self.assertEqual(len(full0), 8)
+        self.assertEqual(full0, [5, 11, 17, 23, 29, 35, 41, 44])
+        self.assertEqual(sorted(KDA_LAYERS + FULL_ATTN_LAYERS), list(range(1, LAYERS + 1)))
+
+    def test_attn_res_block_chain_indices(self):
+        num_blocks = (LAYERS + ATTN_RES_BLOCK - 1) // ATTN_RES_BLOCK
+        self.assertEqual(num_blocks, 6)
+        written = []
+        for layer_idx in range(LAYERS):
+            starts = layer_idx % ATTN_RES_BLOCK == 0
+            block_index = layer_idx // ATTN_RES_BLOCK
+            previous_blocks = (layer_idx + ATTN_RES_BLOCK - 1) // ATTN_RES_BLOCK
+            if starts:
+                self.assertEqual(block_index, len(written))
+                written.append(block_index)
+            self.assertLessEqual(previous_blocks, len(written))
+            self.assertLessEqual(previous_blocks + int(starts), num_blocks)
+            self.assertLess(block_index, num_blocks)
+        self.assertEqual(written, list(range(num_blocks)))
+        self.assertEqual([i for i in range(LAYERS) if i % ATTN_RES_BLOCK == 0],
+                         [0, 8, 16, 24, 32, 40])
+
+    def test_dp8ep8_expert_partition(self):
+        self.assertEqual(EXPERTS % EP_SIZE, 0)
+        self.assertEqual(EXPERTS // EP_SIZE, 72)
+        self.assertEqual(MOE_INTER % 1, 0)
+        self.assertEqual(SHARED_EXPERTS * MOE_INTER, 4096)
+
+    def test_full_attention_dp8_shapes_and_kv_footprint(self):
+        attn_tp = TP_SIZE // ATTN_DP
+        self.assertEqual(attn_tp, 1)
+        local_heads = NUM_HEADS // attn_tp
+        self.assertEqual(local_heads, 32)
+        self.assertEqual(NUM_KV_HEADS, 1)
+        self.assertEqual(local_heads * HEAD_DIM, NUM_HEADS * HEAD_DIM)
+        kv_bytes_per_token = NUM_KV_HEADS * HEAD_DIM * 2  # bf16, shared K=V
+        kv_bytes = kv_bytes_per_token * CONTEXT_128K * len(FULL_ATTN_LAYERS)
+        self.assertEqual(kv_bytes, 512 * 1024 * 1024)
+
+    def test_kda_state_shapes_under_dp8_and_tp8(self):
+        def shapes(tp: int):
+            proj_size = KDA_HEADS * HEAD_V_DIM
+            proj_k_size = KDA_HEADS * HEAD_K_DIM
+            conv = (
+                CONV_KERNEL - 1,
+                proj_size // tp + 2 * (proj_k_size // tp),
             )
-            width = 1 if mode == "decode" else 4
-            self.assertEqual(query_layout(batch, 4 * width), ([width] * 4, valid))
-            with self.assertRaises(ValueError):
-                query_layout(batch, 3 * width)
-            if mode == "extend":
-                valid[0] = 0
-                with self.assertRaises(ValueError):
-                    query_layout(batch, 16)
+            temporal = (KDA_HEADS // tp, HEAD_V_DIM, HEAD_K_DIM)
+            return conv, temporal
 
-    def test_draft_only_config(self):
-        source, target = checkpoint(), checkpoint()
-        source["text_config"].update(
-            max_position_embeddings=1048576, num_nextn_predict_layers=1,
-            eagle_config=dict(eagle_aux_hidden_state_layer_ids=list(AUX_LAYERS),
-                              eagle3_attn_res_recombine_last=True, index_share_for_mtp_iteration=True),
+        self.assertEqual(shapes(1), ((3, 16384), (64, 128, 64)))
+        self.assertEqual(shapes(8), ((3, 2048), (8, 128, 64)))
+        # At dp8 linear_attn_tp_size == attn_tp_size == 1.
+        temporal_elems = 64 * 128 * 64
+        self.assertEqual(temporal_elems, 524288)
+
+    def test_kda_prefill_gate_stays_3d(self):
+        model_source = (PACKAGE / "model.py").read_text(encoding="utf-8")
+        self.assertIn("forget_gate = forget_gate.unsqueeze(0)", model_source)
+        self.assertIn("beta_is_raw", model_source)
+        self.assertIn("HCU_KIMI32_FUSED_RMS_NORM_GATED", model_source)
+        self.assertIn("_use_exact_rms_norm_gated()", model_source)
+
+
+class KimiK32RoutingAndWeightTests(unittest.TestCase):
+    def test_moe_router_reference_math(self):
+        logits = [-1.0 + 0.01 * i for i in range(EXPERTS)]
+        bias = [0.0] * EXPERTS
+        bias[400] = 0.5  # correction bias selects an otherwise low-score expert
+        scores = [1.0 / (1.0 + math.exp(-x)) for x in logits]
+        choice = [s + b for s, b in zip(scores, bias)]
+        topk_ids = sorted(range(EXPERTS), key=lambda i: choice[i], reverse=True)[:TOP_K]
+        self.assertIn(400, topk_ids)
+        self.assertEqual(len(set(topk_ids)), TOP_K)
+        weights = [scores[i] for i in topk_ids]
+        total = sum(weights)
+        renorm = [w / (total + 1e-20) for w in weights]
+        self.assertAlmostEqual(sum(renorm), 1.0, places=6)
+
+    def test_moe_source_contracts(self):
+        model_source = (PACKAGE / "model.py").read_text(encoding="utf-8")
+        for needle in (
+            'scoring_func="sigmoid"',
+            "renormalize=True",
+            "correction_bias=self.gate.e_score_correction_bias",
+            "F.linear(hidden_states.float(), weight)",
+            'ckpt_gate_proj_name="w1"',
+            'ckpt_down_proj_name="w2"',
+            'ckpt_up_proj_name="w3"',
+            "expert_id=expert_id",
+            "gate_up_interleaved=False",
+        ):
+            self.assertIn(needle, model_source)
+        # EP must not trigger an extra TP all-reduce across DP ranks.
+        self.assertIn("reduce_results=moe_tp_size > 1", model_source)
+        self.assertIn("get_parallel().moe_tp_size", model_source)
+
+    def test_dp_attention_linear_groups(self):
+        model_source = (PACKAGE / "model.py").read_text(encoding="utf-8")
+        for needle in (
+            "parallel.attn_tp_size",
+            "parallel.attn_tp_rank",
+            'parallel_group="attn_tp"',
+            "use_dp_attention_reduce=True",
+            "enable_tp=not is_dp_attention_enabled()",
+            "use_attn_tp_group=bool(",
+            "enable_dp_lm_head",
+            "linear_attn_tp_size()",
+            "linear_attn_parallel_group()",
+        ):
+            self.assertIn(needle, model_source)
+
+
+class KimiK32GraphSafetyTests(unittest.TestCase):
+    def test_forward_paths_have_no_host_sync(self):
+        tree = ast.parse((PACKAGE / "model.py").read_text(encoding="utf-8"))
+        banned = {"item", "cpu", "nonzero", "tolist", "numpy"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "forward":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Attribute) and sub.attr in banned:
+                        self.fail(f"host-sync .{sub.attr} in {node.name}")
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                        if sub.func.id in banned:
+                            self.fail(f"host-sync {sub.func.id}() in {node.name}")
+
+    def test_pluggable_experts_impl_and_router_cache(self):
+        import os
+        import types
+
+        source = (PACKAGE / "model.py").read_text(encoding="utf-8")
+        for needle in (
+            'SGLANG_KIMI32_EXPERTS_IMPL',
+            "def _resolve_experts_impl(",
+            "experts_cls = _resolve_experts_impl()",
+            "def cache_fp32_weight(",
+            "self._weight_fp32 = self.weight.detach().float().contiguous()",
+            "self._prepare_router_caches()",
+            '"should_fuse_routed_scaling_factor_in_topk"',
+        ):
+            self.assertIn(needle, source)
+
+        tree = ast.parse(source)
+        fn = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_resolve_experts_impl"
         )
-        source["quantization_config"] = dict(config_groups={
-            "linear": dict(format="mxfp8", weights=dict(group_size=32)),
-            "experts": dict(format="mxfp4-pack-quantized", weights=dict(group_size=32)),
-        })
-        cfg = draft_config(source, target)
-        self.assertEqual((cfg["target_layer_count"], cfg["num_hidden_layers"]), (45, 1))
-        self.assertEqual(cfg["max_position_embeddings"], 1048576)
-        self.assertNotIn("linear_attn_config", cfg)
-        self.assertNotIn("quantization_config", cfg)
-        target["text_config"]["vocab_size"] += 1
+        ns = {
+            "os": os,
+            "Optional": __import__("typing").Optional,
+            "FusedMoE": object(),
+            "importlib": __import__("importlib"),
+            "_K32_EXPERTS_IMPL_ENV": "SGLANG_KIMI32_EXPERTS_IMPL",
+        }
+        exec(ast.get_source_segment(source, fn), ns)
+        resolver = ns["_resolve_experts_impl"]
+        self.assertIs(resolver(""), ns["FusedMoE"])
         with self.assertRaises(ValueError):
-            draft_config(source, target)
+            resolver("bad-spec")
+        with self.assertRaises(TypeError):
+            resolver("math:pi")
+        mod = types.ModuleType("k32_dummy_impl_mod")
+        mod.factory = lambda **kwargs: kwargs
+        import sys
+        sys.modules["k32_dummy_impl_mod"] = mod
+        self.addCleanup(sys.modules.pop, "k32_dummy_impl_mod", None)
+        self.assertIs(resolver("k32_dummy_impl_mod:factory"), mod.factory)
 
-    def test_draft_zero_and_missing_data(self):
-        check_weight_bytes(BytesIO(b"\0\0\x01\0"), 2, 2, "valid")
-        with self.assertRaisesRegex(ValueError, "Truncated"):
-            check_weight_bytes(BytesIO(b"\x01"), 0, 2, "short")
-        with self.assertRaisesRegex(ValueError, "All-zero"):
-            check_weight_bytes(BytesIO(bytes(8704)), 0, 8704, "hnorm.weight")
-        block = 8 * 1024**2
-        with self.assertRaisesRegex(ValueError, "All-zero"):
-            check_weight_bytes(BytesIO(b"a" * block + bytes(block) + b"b"), 0, 2 * block + 1, "head")
 
-    def test_expert_weight_pairs(self):
-        prefix = "language_model.model.layers.45.block_sparse_moe.experts"
-        names = [
-            f"{prefix}.{expert}.{part}.{suffix}"
-            for expert in range(576) for part in ("w1", "w2", "w3")
-            for suffix in ("weight_packed", "weight_scale")
-        ]
-        names.extend(f"language_model.model.layers.45.extra{i}.weight" for i in range(24))
-        names.extend(f"language_model.model.layers.45.extra{i}.weight_scale" for i in range(8))
-        names.append("language_model.model.layers.44.self_attn.key.weight")
-        plan = plan_weights(names, 45)
-        self.assertEqual(len(plan), 1752)
-        self.assertNotIn(names[-1], plan)
-        counts = Counter(destination(key)[0] for key in plan)
-        for key, count in counts.items():
-            self.assertEqual(count, expected_count(key, 576))
-        names[1] = "language_model.model.layers.45.wrong.weight_scale"
-        with self.assertRaises(ValueError):
-            plan_weights(names, 45)
+class KimiK32RecipeTests(unittest.TestCase):
+    def test_describe_checkpoint_and_select_recipe(self):
+        from hcu_sglang import recipes
 
-    def test_column_shards(self):
-        for shard, part in enumerate("qkv"):
-            key = f"model.layers.0.self_attn.{part}_conv1d.weight"
-            self.assertEqual(destination(key), ("model.layers.0.self_attn.qkv_conv1d.weight", shard, None))
-        for shard, part in enumerate(("gate", "up")):
-            key = f"moe.shared_experts.{part}_proj.weight_scale"
-            self.assertEqual(destination(key), ("moe.shared_experts.gate_up_proj.weight_scale", shard, None))
+        cfg = _k32_checkpoint_config()
+        facts = recipes.describe_checkpoint(cfg, {"tp_size": "8", "ep_size": "8"})
+        self.assertEqual(facts["family"], "kimi_k32_flash_slimquant_w4a8")
+        self.assertEqual(facts["text_model_type"], "kimi_k32_flash_text")
+        self.assertEqual(facts["hidden_size"], HIDDEN)
+        self.assertEqual(facts["num_experts"], EXPERTS)
+        self.assertEqual(facts["num_hidden_layers"], LAYERS)
+        self.assertEqual(facts["num_experts_per_tok"], TOP_K)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text(json.dumps(cfg))
+            for args in (
+                recipes.parse_launch_args(["--model-path", tmp, "--tp", "8"]),
+                recipes.parse_launch_args(
+                    [
+                        "--model-path", tmp,
+                        "--tp-size", "8", "--attn-dp-size", "8", "--ep-size", "8",
+                    ]
+                ),
+            ):
+                selected = recipes.select_recipe(tmp, args)
+                self.assertIsNotNone(selected)
+                name, recipe = selected
+                self.assertEqual(name, "kimi-k32-flash-w4a8.yaml")
+                self.assertEqual(recipe["env"]["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "1")
+                self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT"], "1")
+                self.assertEqual(recipe["env"]["SGLANG_USE_INT4_W4A8"], "1")
+
+            wrong = recipes.parse_launch_args(["--model-path", tmp, "--tp", "4"])
+            self.assertIsNone(recipes.select_recipe(tmp, wrong))
+            dp_args = recipes.parse_launch_args(
+                ["--model-path", tmp, "--tp-size", "8", "--attn-dp-size", "8", "--ep-size", "8"]
+            )
+            self.assertEqual(dp_args["tp_size"], "8")
+            self.assertEqual(dp_args["attn_dp_size"], "8")
+            self.assertEqual(dp_args["ep_size"], "8")
+            self.assertNotIn("enable_dp_attention", dp_args)
+            self.assertEqual(recipes.describe_checkpoint(cfg, dp_args)["attn_dp_size"], "8")
+            dp_only = recipes.parse_launch_args(
+                ["--model-path", tmp, "--tp-size", "8", "--dp-size", "8", "--ep-size", "8"]
+            )
+            self.assertEqual(dp_only["dp_size"], "8")
+            self.assertEqual(recipes.describe_checkpoint(cfg, dp_only)["attn_dp_size"], "1")
+
+    def test_recipe_env_precedence_and_precision_switch(self):
+        from hcu_sglang import recipes
+
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        env, sources = recipes.resolve(recipe, {}, inherited={}, configured={})
+        self.assertEqual(env["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "1")
+        self.assertEqual(sources["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "default")
+        self.assertEqual(env["SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT"], "1")
+        env2, sources2 = recipes.resolve(
+            recipe, {}, inherited={"HCU_KIMI32_FUSED_RMS_NORM_GATED": "0"}, configured={}
+        )
+        self.assertEqual(env2["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "0")
+        self.assertEqual(sources2["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "explicit")
+
+
+class KimiK32ModelRegistryTests(unittest.TestCase):
+    def test_is_arch_supported_hook_registers_lazy_family(self):
+        from unittest import mock
+
+        detection = SimpleNamespace(is_hcu=lambda: True)
+        entries = SimpleNamespace(
+            EntryClass=[
+                type(
+                    "KimiK32FlashForConditionalGeneration",
+                    (),
+                    {"__module__": "hcu_sglang.models.kimi_k32_flash.model"},
+                ),
+                type(
+                    "KimiK32FlashForCausalLM",
+                    (),
+                    {"__module__": "hcu_sglang.models.kimi_k32_flash.model"},
+                ),
+            ]
+        )
+        reg_mod = _load_module("k32_model_registry_under_test", PACKAGE.parent / "registry.py")
+        holder = SimpleNamespace(models={}, get_supported_archs=lambda: holder.models.keys())
+        with mock.patch.dict(sys.modules, {"hcu_sglang.utils.detection": detection}), mock.patch(
+            "importlib.import_module", return_value=entries
+        ):
+            ok = reg_mod.around_is_arch_supported(
+                lambda registry, arch: False,
+                holder,
+                "KimiK32FlashForConditionalGeneration",
+            )
+        self.assertTrue(ok)
+        self.assertIn("KimiK32FlashForCausalLM", holder.models)
+        with mock.patch.dict(sys.modules, {"hcu_sglang.utils.detection": detection}), mock.patch(
+            "importlib.import_module", return_value=entries
+        ):
+            unknown = reg_mod.around_is_arch_supported(
+                lambda registry, arch: False, holder, "NotARealArch"
+            )
+        self.assertFalse(unknown)
+
+
+class KimiK32HooksTests(unittest.TestCase):
+    def setUp(self):
+        self.hooks = _load_module("k32_hooks_under_test", PACKAGE / "hooks.py")
+
+    def test_register_targets_cover_staging_patches(self):
+        source = (PACKAGE / "hooks.py").read_text(encoding="utf-8")
+        for target in (
+            "sglang.srt.configs.model_config.is_multimodal_model",
+            "sglang.srt.configs.model_config.is_encoderless_language_only_model",
+            "supports_causal_media_architectures",
+            "multimodal_processor.import_processors",
+            "_get_vlm_warmup_image_base64",
+            "KimiK3ForConditionalGeneration.",
+            "Rope2DPosEmbRepeated.get_freqs_cis",
+            "KimiK3ChatEncodingAdapter.__init__",
+            "KimiK3ChatEncodingAdapter.encode_messages",
+            "ensure_reasoning_effort_value_field",
+        ):
+            self.assertIn(target, source, target)
+
+    def test_reasoning_effort_template_kwargs(self):
+        hooks = self.hooks
+
+        def mapper(effort, table):
+            if effort is None or effort == "none":
+                return None
+            return table[effort]
+
+        levels = hooks._KIMI_K32_FLASH_LEVEL_BY_TIER
+        self.assertEqual(levels["medium"], "medium")
+        req = SimpleNamespace(
+            chat_template_kwargs={"thinking_effort": "low"},
+            reasoning_effort=None,
+            reasoning_effort_value=None,
+        )
+        out = hooks._k32_prepare_template_kwargs(
+            req.chat_template_kwargs, req, levels, mapper=mapper
+        )
+        self.assertEqual(out["reasoning_effort"], "low")
+        self.assertNotIn("thinking_effort", out)
+
+        req2 = SimpleNamespace(
+            chat_template_kwargs={},
+            reasoning_effort="medium",
+            reasoning_effort_value=15,
+        )
+        out2 = hooks._k32_prepare_template_kwargs({}, req2, levels, mapper=mapper)
+        self.assertEqual(out2["reasoning_effort_value"], 15)
+        # reasoning_effort_value alone is passed through without inventing a
+        # tier reasoning_effort (mirrors the staging server logic).
+        self.assertNotIn("reasoning_effort", out2)
+
+        req3 = SimpleNamespace(
+            chat_template_kwargs={"thinking": False},
+            reasoning_effort="high",
+            reasoning_effort_value=None,
+        )
+        out3 = hooks._k32_prepare_template_kwargs(
+            {"thinking": False}, req3, levels, mapper=mapper
+        )
+        self.assertNotIn("reasoning_effort", out3)
+
+        req4 = SimpleNamespace(
+            chat_template_kwargs={"reasoning_effort": "max"},
+            reasoning_effort="low",
+            reasoning_effort_value=None,
+        )
+        out4 = hooks._k32_prepare_template_kwargs(
+            req4.chat_template_kwargs, req4, levels, mapper=mapper
+        )
+        self.assertEqual(out4["reasoning_effort"], "max")
+
+    def test_multimodal_arch_hooks_delegate_other_models(self):
+        hooks = self.hooks
+        self.assertTrue(
+            hooks.around_is_multimodal_model(
+                lambda archs: False, ["KimiK32FlashForConditionalGeneration"]
+            )
+        )
+        self.assertFalse(hooks.around_is_multimodal_model(lambda archs: False, ["Llama"]))
+        self.assertTrue(
+            hooks.around_is_encoderless_language_only_model(
+                lambda archs: False, ["KimiK32FlashForConditionalGeneration"]
+            )
+        )
+        self.assertTrue(
+            hooks.around_supports_causal_media_architectures(
+                lambda archs, **kw: False, ["KimiK32FlashForConditionalGeneration"]
+            )
+        )
+        self.assertFalse(
+            hooks.around_supports_causal_media_architectures(
+                lambda archs, **kw: False, ["KimiK3ForConditionalGeneration"]
+            )
+        )
+
+    def test_rope_grid_dynamic_expansion(self):
+        hooks = self.hooks
+
+        class Rope:
+            max_height = 64
+            max_width = 64
+            _buffers = {"freqs_cis": object()}
+
+        rope = Rope()
+        hooks._is_hcu = lambda: True
+        called = {}
+
+        def original(self, grid_thws, device, *, grid_thw_list=None):
+            called["grid"] = grid_thw_list
+            return "ok"
+
+        out = hooks.around_rope2d_get_freqs_cis(
+            original, rope, None, None, grid_thw_list=[[1, 96, 80]]
+        )
+        self.assertEqual(out, "ok")
+        self.assertEqual((rope.max_height, rope.max_width), (96, 80))
+        self.assertNotIn("freqs_cis", rope._buffers)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -47,6 +47,9 @@ def register_hooks() -> None:
     HookRegistry.register(
         f"{target}.forward_extend", around_forward_extend, HookType.AROUND
     )
+    from hcu_sglang.mem_cache.shared_kv_pool import register_shared_kv_hooks
+
+    register_shared_kv_hooks()
 # Fork implementation is used only when the optional AITER Triton extend path is enabled.
 def forward_extend(
     self,

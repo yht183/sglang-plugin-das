@@ -26,12 +26,18 @@ from sglang.srt.utils import get_bool_env_var
 from hcu_sglang.layers.attention.linear.kda_state_indices import prepare_fused_replay_state_indices
 from hcu_sglang.layers.attention.linear import gdn_commit
 
+from sglang.kernels.ops.mamba import causal_conv1d_triton as _cc1d_triton
+
 _hcu_causal_conv1d_fn = None
 _hcu_causal_conv1d_update = None
+# The bundled C++ causal_conv1d_cuda binary lacks gfx936 kernel images
+# (hipErrorNoBinaryForGpu at causal_conv1d/cpp_functions.py). Default HCU to
+# Triton conv and read the opt-in env dynamically at call time so setting
+# SGLANG_KDA_USE_CAUSAL_CONV1D_HCU=false after import also takes effect.
 _use_hcu_cc1d = is_hcu() and get_bool_env_var(
-    "SGLANG_KDA_USE_CAUSAL_CONV1D_HCU", default="true"
+    "SGLANG_KDA_USE_CAUSAL_CONV1D_HCU", default="false"
 )
-if _use_hcu_cc1d:
+if is_hcu():
     from causal_conv1d import (
         causal_conv1d_fn_hcu as _hcu_causal_conv1d_fn,
         causal_conv1d_update as _hcu_causal_conv1d_update,
@@ -94,12 +100,13 @@ def _run_causal_conv1d_update(
     *,
     activation="silu",
     conv_state_indices=None,
-    use_hcu=True,
     **kwargs,
 ):
-    """HCU uses the operator-library single-step causal conv; other platforms
-    keep the sglang triton implementation (or its NPU/CPU overrides)."""
-    if use_hcu and _hcu_causal_conv1d_update is not None and not kwargs:
+    """HCU defaults to sglang Triton causal conv update (C++ lacks gfx936 binary);
+    set SGLANG_KDA_USE_CAUSAL_CONV1D_HCU=true to opt back into the C++ library."""
+    if _hcu_causal_conv1d_update is not None and not kwargs and get_bool_env_var(
+        "SGLANG_KDA_USE_CAUSAL_CONV1D_HCU", default="false"
+    ):
         return _hcu_causal_conv1d_update(
             x,
             conv_state,
@@ -108,7 +115,7 @@ def _run_causal_conv1d_update(
             activation=activation,
             conv_state_indices=conv_state_indices,
         )
-    return causal_conv1d_update(
+    return _cc1d_triton.causal_conv1d_update(
         x,
         conv_state,
         weight,
@@ -1087,7 +1094,6 @@ class _KdaMethods:
             layer.bias,
             activation="silu",
             conv_state_indices=cache_indices,
-            use_hcu=getattr(layer, "use_hcu_conv1d_update", True),
         )
         q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

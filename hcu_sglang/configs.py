@@ -64,3 +64,6 @@ def register_hooks():
         from hcu_sglang.models.qwen import released_config
 
         released_config.register_hooks()
+        from hcu_sglang.models.kimi_k32_flash import config as kimi_k32_flash_config
+
+        kimi_k32_flash_config.register_hooks()
