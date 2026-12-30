@@ -6,6 +6,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from .prefill import attend
+from .routing import select_history, use_moba_topk
 
 
 @triton.jit
@@ -82,10 +83,12 @@ def _select(q, keys, slots, width, prefix, route_query):
     batch, length = slots.shape
     columns = (length - 1) // 4
     routes = _pool(keys, slots)
-    positions = (torch.arange(width, device=q.device, dtype=torch.int32) + prefix) // 4
+    fused = use_moba_topk(q, columns, width, prefix)
     queries = route_query(q.mean(1, dtype=torch.float32), query=True).view(batch, width, 256)
     blocks = torch.empty((batch, width, 512), device=q.device, dtype=torch.int32)
-    candidates = torch.arange(columns, device=q.device, dtype=torch.int32)
+    if not fused:
+        positions = (torch.arange(width, device=q.device, dtype=torch.int32) + prefix) // 4
+        candidates = torch.arange(columns, device=q.device, dtype=torch.int32)
     tile = _tile(columns)
     for start in range(0, width, tile):
         part = queries[:, start:start + tile]
@@ -94,11 +97,15 @@ def _select(q, keys, slots, width, prefix, route_query):
         # changes scores near the top-k boundary for some actual model queries.
         for i in range(batch):
             torch.mm(part[i], routes[i].T, out=scores[i])
-        scores.masked_fill_(candidates >= positions[start:start + tile, None], -torch.inf)
-        ids = scores.view(-1, columns).topk(511, sorted=False).indices
-        blocks[:, start:start + tile, :511] = ids.view(batch, -1, 511)
+        if fused:
+            select_history(scores, blocks, start, prefix)
+        else:
+            scores.masked_fill_(candidates >= positions[start:start + tile, None], -torch.inf)
+            ids = scores.view(-1, columns).topk(511, sorted=False).indices
+            blocks[:, start:start + tile, :511] = ids.view(batch, -1, 511)
         del scores
-    blocks[:, :, 511] = positions
+    if not fused:
+        blocks[:, :, 511] = positions
     return blocks.view(-1, 512)
 
 

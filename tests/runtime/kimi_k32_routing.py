@@ -43,6 +43,36 @@ class K32RoutingTests(unittest.TestCase):
                 parts.append(_prefill_attention(q[left - skip:right - skip], keys[selected, 0], values[selected, 0]))
             torch.testing.assert_close(actual, torch.cat(parts), rtol=0, atol=0)
 
+    @patch.dict("os.environ", HCU_K32_MOBA_TOPK="1")
+    def test_moba_topk_causal_order(self):
+        from hcu_sglang.models.kimi_k32_flash.paged_moba import _tile
+        from hcu_sglang.models.kimi_k32_flash.routing import select_history, use_moba_topk
+
+        for batch, width, length in ((2, 83, 16385), (2, 320, 32000), (1, 1280, 128000),
+                                     (1, 2560, 256000), (1, 65, 262144)):
+            prefix, columns = length - width, (length - 1) // 4
+            blocks = torch.full((batch, width, 512), -1, device="cuda", dtype=torch.int32)
+            self.assertTrue(use_moba_topk(blocks, columns, width, prefix))
+            tile = _tile(columns)
+            for start in range(0, width, tile):
+                rows = min(width - start, tile)
+                scores = torch.randn(batch, rows, columns, device="cuda")
+                scores[:, 0].zero_()
+                scores[:, 1::2].round_()
+                positions = (torch.arange(start, start + rows, device="cuda") + prefix) // 4
+                mask = torch.arange(columns, device="cuda") >= positions[:, None]
+                scores.masked_fill_(mask, 1.e6)
+                select_history(scores, blocks, start, prefix)
+                reference = scores.masked_fill_(mask, -torch.inf).view(-1, columns).topk(511, sorted=False)
+                actual = blocks[:, start:start + rows]
+                self.assertTrue(torch.equal(actual[:, :, :511], reference.indices.view(batch, rows, 511)))
+                self.assertTrue(torch.equal(actual[:, :, -1], positions.expand(batch, rows)))
+                self.assertTrue((blocks[:, start + rows:] == -1).all())
+        for n, w, p in ((4095, 80, 16304), (32000, 63, 127937), (65536, 256, 261889), (8000, 1024, 0)):
+            self.assertFalse(use_moba_topk(blocks, n, w, p))
+        with patch.dict("os.environ", HCU_K32_MOBA_TOPK="0"):
+            self.assertFalse(use_moba_topk(blocks, 31999, 1280, 126720))
+
     def test_conv_prefill(self):
         from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
 

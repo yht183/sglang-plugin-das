@@ -15,11 +15,10 @@ import torch
 
 
 @functools.cache
-def _library():
-    source = Path(__file__).with_suffix(".cu")
+def _compile(source):
     compiler = os.getenv("HIPCC") or shutil.which("hipcc")
     if not compiler:
-        raise RuntimeError("HCU_K32_HIP_ROUTING requires hipcc")
+        raise RuntimeError("K3.2 routing requires hipcc")
     flags = ("-O3", "-std=c++17", "--offload-arch=gfx936", "-shared", "-fPIC")
     key = hashlib.sha256(source.read_bytes() + repr((
         str(Path(compiler).resolve()), torch.version.hip, flags,
@@ -46,7 +45,12 @@ def _library():
                                        check=True, timeout=180)
                         output.replace(path)
                 break
-    lib = ctypes.CDLL(str(path))
+    return ctypes.CDLL(str(path))
+
+
+@functools.cache
+def _library():
+    lib = _compile(Path(__file__).with_suffix(".cu"))
     lib.select16.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2
     lib.align576.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 2
     lib.select16.restype = lib.align576.restype = ctypes.c_int
@@ -112,3 +116,34 @@ def wrap_align(original):
         return out, experts, padded
 
     return align
+
+
+@functools.cache
+def _moba_library():
+    lib = _compile(Path(__file__).with_name("moba_topk.cu"))
+    lib.select511.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 6
+    lib.select511.restype = ctypes.c_int
+    return lib
+
+
+def use_moba_topk(q, columns, width, prefix):
+    return (os.getenv("HCU_K32_MOBA_TOPK") == "1" and 4096 <= columns < 65536
+            and width >= 64 and prefix >= 2048 and q.is_cuda
+            and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0] == "gfx936"
+            and not torch.cuda.is_current_stream_capturing())
+
+
+def select_history(scores, blocks, start, prefix):
+    b, rows, columns = scores.shape
+    width = blocks.shape[1]
+    if (not scores.is_cuda or scores.device != blocks.device or scores.dtype != torch.float32
+            or blocks.dtype != torch.int32 or not scores.is_contiguous() or not blocks.is_contiguous()
+            or blocks.shape != (b, width, 512) or start < 0 or start + rows > width
+            or not 4096 <= columns < 65536 or prefix < 2048 or (prefix + width - 1) // 4 != columns):
+        raise ValueError("Invalid K3.2 MoBA history tile")
+    code = _moba_library().select511(
+        torch.cuda.current_stream(scores.device).cuda_stream, scores.data_ptr(), blocks.data_ptr(),
+        b, width, columns, rows, start, prefix,
+    )
+    if code:
+        raise RuntimeError(f"K3.2 MoBA TopK HIP launch failed ({code})")
