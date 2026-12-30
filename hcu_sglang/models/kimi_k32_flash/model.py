@@ -41,9 +41,9 @@ def _validate_runtime():
     if parallel.pp_size > 1 or parallel.moe_ep_size > 1 or parallel.attn_dp_size > 1:
         if not fast_prefill() or os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
             raise ValueError("K3.2 PP, DP and EP require AITER fast benchmark prefill")
-        if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4)
+        if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4, 8)
                                     or parallel.moe_ep_size != 1):
-            raise ValueError("K3.2 pipeline prefill requires PP2 with TP2 or TP4 and EP1")
+            raise ValueError("K3.2 pipeline prefill requires PP2 with TP2, TP4 or TP8 and EP1")
         if parallel.moe_ep_size not in (1, 2) or parallel.tp_size not in (2, 4, 8):
             raise ValueError("K3.2 supports up to two expert groups")
     if get_memory().enable_unified_memory:
@@ -302,7 +302,7 @@ class TextBody(nn.Module):
             for index in range(self.start_layer, self.end_layer):
                 self.layers[index].block_sparse_moe.shared_group = group
             if (os.getenv("HCU_K32_MOE_GRAPH") == "1" and get_parallel().tp_size == 8
-                    and get_parallel().attn_dp_size == 1
+                    and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1
                     and self.layers[0].fuse_residual and self.layers[0].block_sparse_moe.hip_routing):
                 from .prefill_graph import MoEPrefillGraph
 
