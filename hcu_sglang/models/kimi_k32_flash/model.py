@@ -262,6 +262,7 @@ class KimiK32FlashMoE(nn.Module):
         layer_idx: int,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
+        experts_cls=None,
     ):
         super().__init__()
         hidden = config.hidden_size
@@ -290,23 +291,42 @@ class KimiK32FlashMoE(nn.Module):
         # dispatch/combine already returns each source rank its summed rows, so
         # FusedMoE must not all-reduce across the TP group (= the DP ranks).
         # Only a real MoE-TP shard (TP8/EP1: moe_tp_size == 8) needs the reduce.
+        parallel = get_parallel()
         moe_tp_size = get_parallel().moe_tp_size
+        moe_ep_size = parallel.moe_ep_size
         # Pluggable routed-experts factory: default FusedMoE; a graph-safe
         # humming-style W4A8 MoE can be selected via SGLANG_KIMI32_EXPERTS_IMPL
-        # (resolved at construction time, not in forward).
-        experts_cls = _resolve_experts_impl()
+        # (resolved at construction time, not in forward). Draft layers pass
+        # experts_cls=FusedMoE explicitly to use W8A8 INT8 FusedMoE.
+        if experts_cls is None:
+            experts_cls = _resolve_experts_impl()
         self.experts = experts_cls(
             num_experts=config.num_experts,
             top_k=config.num_experts_per_token,
             hidden_size=latent,
             intermediate_size=intermediate,
             layer_id=layer_idx,
-            reduce_results=moe_tp_size > 1,
+            reduce_results=moe_tp_size > 1 or (
+                experts_cls is FusedMoE
+                and moe_ep_size > 1
+                and not is_dp_attention_enabled()
+            ),
             quant_config=quant_config,
             routed_scaling_factor=self.routed_scaling_factor,
             activation="silu",
             gate_up_interleaved=False,
             prefix=add_prefix("experts", prefix),
+        )
+        # Standard FusedMoE with moe_a2a_backend=none under DP-attention + EP>1
+        # needs explicit all_gatherv / reduce_scatterv around local expert compute.
+        self._needs_dp_ep_gather = (
+            experts_cls is FusedMoE
+            and is_dp_attention_enabled()
+            and moe_ep_size > 1
+            and not getattr(self.experts, "requires_all_ranks_collective", False)
+            and not getattr(
+                getattr(self.experts, "dispatcher", None), "fp4_allgather", False
+            )
         )
         self.topk = TopK(
             top_k=config.num_experts_per_token,
@@ -338,13 +358,40 @@ class KimiK32FlashMoE(nn.Module):
             prefix=add_prefix("shared_experts", prefix),
         )
 
+    def _forward_experts(
+        self, down: torch.Tensor, topk_output: StandardTopKOutput
+    ) -> torch.Tensor:
+        if not getattr(self, "_needs_dp_ep_gather", False):
+            return self.experts(down, topk_output)
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+
+        sizes = get_dp_global_num_tokens()
+        if not sizes or sum(sizes) == 0:
+            return down
+        tp_group = get_parallel().tp_group
+        topk_weights_g, topk_ids_g, down_g = tp_group.all_gatherv(
+            [topk_output.topk_weights, topk_output.topk_ids, down],
+            sizes=sizes,
+        )
+        global_topk = StandardTopKOutput(
+            topk_weights=topk_weights_g,
+            topk_ids=topk_ids_g,
+            router_logits=topk_weights_g,
+        )
+        routed_g = self.experts(down_g, global_topk)
+        routed = torch.empty_like(down)
+        tp_group.reduce_scatterv(routed_g, output=routed, sizes=sizes)
+        return routed
+
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
-            if getattr(self.experts, "requires_all_ranks_collective", False):
+            if getattr(self.experts, "requires_all_ranks_collective", False) or getattr(
+                self, "_needs_dp_ep_gather", False
+            ):
                 empty_down = hidden_states.new_empty((0, self.experts.hidden_size))
                 empty_tw = hidden_states.new_empty((0, self.experts.top_k), dtype=torch.float32)
                 empty_ti = hidden_states.new_empty((0, self.experts.top_k), dtype=torch.int32)
-                self.experts(
+                self._forward_experts(
                     empty_down,
                     StandardTopKOutput(
                         topk_weights=empty_tw,
@@ -383,7 +430,7 @@ class KimiK32FlashMoE(nn.Module):
             router_logits=router_logits,
         )
         down, _ = self.routed_expert_down_proj(hidden_states)
-        routed = self.experts(down, topk_output)
+        routed = self._forward_experts(down, topk_output)
         routed = self.routed_expert_norm(routed)
         routed, _ = self.routed_expert_up_proj(routed)
         shared = self.shared_experts(hidden_states)
@@ -845,6 +892,9 @@ class KimiK32FlashTextModel(nn.Module):
         self.output_attn_res_proj = ReplicatedLinear(
             config.hidden_size, 1, bias=False, quant_config=None
         )
+        self.capture_aux_hidden_states: bool = False
+        self.layers_to_capture: List[int] = []
+        self.eagle3_attn_res_recombine_last: bool = True
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -855,21 +905,49 @@ class KimiK32FlashTextModel(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ):
         x = self.embed_tokens(input_ids) if input_embeds is None else input_embeds
         blocks = x.new_empty((x.size(0), self.num_blocks, x.size(1)))
-        for layer in self.layers:
+        capture_aux = self.capture_aux_hidden_states and bool(self.layers_to_capture)
+        aux_hidden_states: List[torch.Tensor] = []
+        capture_set = set(self.layers_to_capture) if capture_aux else None
+
+        for idx, layer in enumerate(self.layers):
             x = layer(positions, x, blocks, forward_batch)
-        x = _attn_res(
+            if capture_set is not None and idx in capture_set:
+                aux_hidden_states.append(x)
+
+        if not capture_aux:
+            x = _attn_res(
+                x,
+                blocks,
+                self.output_attn_res_norm,
+                self.output_attn_res_proj,
+                self.norm,
+                num_blocks=self.num_blocks,
+                block_write_idx=-1,
+            )
+            return x
+
+        # Compute pre-norm AttnRes recombination first so eagle3_attn_res_recombine_last
+        # captures the exact un-normalized output_attn_res state (matching upstream vLLM).
+        x_recombined = _attn_res(
             x,
             blocks,
             self.output_attn_res_norm,
             self.output_attn_res_proj,
-            self.norm,
+            None,
             num_blocks=self.num_blocks,
             block_write_idx=-1,
         )
-        return x
+        if (
+            self.eagle3_attn_res_recombine_last
+            and self.layers_to_capture[-1] == len(self.layers) - 1
+            and aux_hidden_states
+        ):
+            aux_hidden_states[-1] = x_recombined
+        x = self.norm(x_recombined)
+        return x, aux_hidden_states
 
 
 class KimiK32FlashForCausalLM(nn.Module):
@@ -906,9 +984,44 @@ class KimiK32FlashForCausalLM(nn.Module):
             prefix=add_prefix("lm_head", prefix),
         )
         self.logits_processor = LogitsProcessor(config)
+        self.capture_aux_hidden_states = False
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.embed_tokens
+
+    def get_embed_and_head(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.model.embed_tokens.weight, self.lm_head.weight
+
+    def set_embed(self, embed: torch.Tensor) -> None:
+        self.model.embed_tokens.weight = embed
+
+    def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
+        self.model.embed_tokens.weight = embed
+        self.lm_head.weight = head
+
+    def set_eagle3_layers_to_capture(
+        self, layer_ids: Optional[List[int]] = None
+    ) -> None:
+        if layer_ids is None:
+            eagle_cfg = getattr(self.config, "eagle_config", None) or {}
+            layer_ids = list(
+                eagle_cfg.get("eagle_aux_hidden_state_layer_ids")
+                or [7, 23, self.config.num_hidden_layers - 1]
+            )
+        else:
+            layer_ids = list(layer_ids)
+        eagle_cfg = getattr(self.config, "eagle_config", None) or {}
+        recombine_last = bool(eagle_cfg.get("eagle3_attn_res_recombine_last", True))
+        self.capture_aux_hidden_states = True
+        self.model.capture_aux_hidden_states = True
+        self.model.layers_to_capture = layer_ids
+        self.model.eagle3_attn_res_recombine_last = recombine_last
+        if get_tensor_model_parallel_rank() == 0:
+            logger.info(
+                "KimiK32Flash EAGLE3 aux capture enabled: layers=%s, recombine_last=%s",
+                layer_ids,
+                recombine_last,
+            )
 
     def forward(
         self,
@@ -918,10 +1031,19 @@ class KimiK32FlashForCausalLM(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ):
-        hidden_states = self.model(input_ids, positions, forward_batch, input_embeds)
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = self.model(
+                input_ids, positions, forward_batch, input_embeds
+            )
+        else:
+            hidden_states = self.model(
+                input_ids, positions, forward_batch, input_embeds
+            )
+        res = self.logits_processor(
+            input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
         )
+        return res
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
@@ -1073,6 +1195,27 @@ class KimiK32FlashForConditionalGeneration(nn.Module):
     @property
     def end_layer(self) -> int:
         return self.config.text_config.num_hidden_layers
+
+    @property
+    def lm_head(self):
+        return self.language_model.lm_head
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.language_model.get_input_embeddings()
+
+    def get_embed_and_head(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        return self.language_model.get_embed_and_head()
+
+    def set_embed(self, embed: torch.Tensor) -> None:
+        self.language_model.set_embed(embed)
+
+    def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
+        self.language_model.set_embed_and_head(embed, head)
+
+    def set_eagle3_layers_to_capture(
+        self, layer_ids: Optional[List[int]] = None
+    ) -> None:
+        self.language_model.set_eagle3_layers_to_capture(layer_ids)
 
     def forward(
         self,

@@ -43,7 +43,7 @@ logger = logging.getLogger("k32_e2e_v2_hooks")
 
 W16_DIR = ""
 W20_DIR = ""
-W13_MQA_DIR = ""
+W13_MQA_DIR = os.environ.get("HCU_MQA_SHARED_KV_DIR", "").strip()
 W15_MQA_DIR = ""
 try:
     from lightop.kimi_k32.mqa_shared_kv import get_w15_so_path as _get_w15_so_path
@@ -62,6 +62,7 @@ _W15_LIB = None
 _MQA_LABEL = "unset"
 _MQA_LOGGED_DECODE = False
 _MQA_LOGGED_VERIFY = False
+_MQA_LOGGED_DRAFT_EXTEND = False
 _HOST_GAP_TLS = threading.local()
 _V3_PREQUANT = threading.local()
 _V3_OPS = None
@@ -249,9 +250,12 @@ def _get_mqa_mod():
     global _MQA_MOD, _MQA_LABEL
     if _MQA_MOD is not None:
         return _MQA_MOD
-    mqa_dir = os.environ.get("HCU_MQA_SHARED_KV_DIR", W13_MQA_DIR)
-    _ensure_sys_path(mqa_dir)
-    import mqa_shared_kv as mod
+    mqa_dir = os.environ.get("HCU_MQA_SHARED_KV_DIR", W13_MQA_DIR).strip()
+    if mqa_dir:
+        _ensure_sys_path(mqa_dir)
+        import mqa_shared_kv as mod
+    else:
+        from lightop.kimi_k32 import mqa_shared_kv as mod
 
     so_override = os.environ.get("HCU_MQA_SHARED_KV_SO", "").strip()
     mod._load_lib(so_override or None)
@@ -297,17 +301,18 @@ def _mqa_verify_fwd(
     k_descale, v_descale, sm_scale,
     logit_cap=0.0, sliding_window_size=-1, sinks=None,
     window_kv_offsets=None, xai_temperature_len=None,
-    max_bs=None, workspace=None, **kwargs,
+    max_bs=None, workspace=None, _mode_tag="VERIFY", **kwargs,
 ) -> bool:
-    global _MQA_LOGGED_VERIFY
+    global _MQA_LOGGED_VERIFY, _MQA_LOGGED_DRAFT_EXTEND
     import torch
 
     if (
         not causal
-        or custom_mask is not None
+        or kwargs.get("score_mod") is not None
+        or kwargs.get("aux_tensors") is not None
+        or kwargs.get("lse_extend") is not None
         or q.dtype != torch.bfloat16
         or k_buffer.dtype != torch.bfloat16
-        or k_buffer.data_ptr() != v_buffer.data_ptr()
         or k.data_ptr() != v.data_ptr()
         or q.ndim != 3
         or q.shape[1] != 32
@@ -321,6 +326,7 @@ def _mqa_verify_fwd(
         or sinks is not None
         or window_kv_offsets is not None
         or (xai_temperature_len is not None and xai_temperature_len > 0)
+        or kv_indices is None
     ):
         return False
     B = kv_indptr.numel() - 1
@@ -342,9 +348,13 @@ def _mqa_verify_fwd(
         sm_scale=float(sm_scale),
         workspace=workspace,
     )
-    if not _MQA_LOGGED_VERIFY:
+    if _mode_tag == "DRAFT_EXTEND":
+        if not _MQA_LOGGED_DRAFT_EXTEND:
+            _MQA_LOGGED_DRAFT_EXTEND = True
+            print(f"[k32_e2e_v2] MQA {_MQA_LABEL} DRAFT_EXTEND active: B={B}, q_len=4, ns={ns}, shared_buf={k_buffer.data_ptr() == v_buffer.data_ptr()}", flush=True)
+    elif not _MQA_LOGGED_VERIFY:
         _MQA_LOGGED_VERIFY = True
-        print(f"[k32_e2e_v2] MQA {_MQA_LABEL} VERIFY active: B={B}, q_len=4, ns={ns}", flush=True)
+        print(f"[k32_e2e_v2] MQA {_MQA_LABEL} VERIFY active: B={B}, q_len=4, ns={ns}, has_custom_mask={custom_mask is not None}", flush=True)
     return True
 
 
@@ -363,13 +373,25 @@ def _install_mqa_hooks() -> None:
         if kind == "w15" and path_or_so:
             w15_lib = _load_w15_lib(path_or_so)
         # Keep v10_prod available for q_len=4 verify (and as fallback when kind != "w15").
-        if W13_MQA_DIR and os.path.isfile(os.path.join(W13_MQA_DIR, "build", "libmqa_shared_kv.so")):
+        try:
+            from lightop.kimi_k32.mqa_shared_kv import (
+                get_mqa_shared_kv_so_path as _get_v10_so_path,
+            )
+            _lightop_v10_so = _get_v10_so_path()
+        except Exception:
+            _lightop_v10_so = ""
+        if (
+            (
+                W13_MQA_DIR
+                and os.path.isfile(os.path.join(W13_MQA_DIR, "build", "libmqa_shared_kv.so"))
+            )
+            or os.path.isfile(_lightop_v10_so)
+            or kind != "w15"
+        ):
             try:
                 v10_mod = _get_mqa_mod()
             except Exception:
                 v10_mod = None
-        elif kind != "w15":
-            v10_mod = _get_mqa_mod()
 
         max_bs = getattr(backend, "max_bs", None)
         if max_bs is None:
@@ -394,7 +416,7 @@ def _install_mqa_hooks() -> None:
             print(f"[k32_e2e_v3] Native ps=64 MQA metadata buffers ready (max_bs={max_bs}, max_pages={max_pages})", flush=True)
         ws = backend._mqa_shared_kv_ws
 
-        if v10_mod is not None:
+        if v10_mod is not None and getattr(backend, "topk", 0) == 1:
             def _bound_verify(*v_args, **v_kwargs):
                 v_kwargs["workspace"] = ws
                 return _mqa_verify_fwd(*v_args, **v_kwargs)
@@ -462,7 +484,7 @@ def _install_mqa_hooks() -> None:
 
         if (
             k_buffer.dtype != torch.bfloat16
-            or k_buffer.data_ptr() != v_buffer.data_ptr()
+            or (k_buffer.data_ptr() != v_buffer.data_ptr() and k.data_ptr() != v.data_ptr())
             or k_buffer.shape[-2] != 1
             or k_buffer.shape[-1] != 256
             or B <= 0
@@ -610,8 +632,27 @@ def _install_mqa_hooks() -> None:
     def before_init_forward_metadata(backend, forward_batch, *args, **kwargs):
         backend._v3_ps64_ready = False
 
+    def before_forward_extend(backend, q, k, v, layer, forward_batch, *args, **kwargs):
+        backend._mqa_cur_forward_mode = forward_batch.forward_mode
+
+    def around_forward_extend_kernel(original, backend, layer, *args, **kwargs):
+        fm = getattr(backend, "_mqa_cur_forward_mode", None)
+        if (
+            fm is not None
+            and fm.is_draft_extend_v2()
+            and getattr(backend, "_mqa_v10_mod", None) is not None
+            and getattr(backend, "topk", 0) == 1
+            and getattr(backend, "dllm_attention", None) is None
+            and getattr(backend.forward_metadata, "block_boundaries", None) is None
+            and _mqa_verify_fwd(*args, workspace=backend._mqa_shared_kv_ws, _mode_tag="DRAFT_EXTEND", **kwargs)
+        ):
+            return None
+        return original(backend, layer, *args, **kwargs)
+
     HookRegistry.register(f"{target}.__init__", after_triton_init, HookType.AFTER)
     HookRegistry.register(f"{target}.forward_decode", around_forward_decode, HookType.AROUND)
+    HookRegistry.register(f"{target}.forward_extend", before_forward_extend, HookType.BEFORE)
+    HookRegistry.register(f"{target}._forward_extend_kernel", around_forward_extend_kernel, HookType.AROUND)
     if _env_true("MQA_NATIVE_PS64", "0"):
         HookRegistry.register(f"{target}._update_decode_kv_buffers", around_update_decode_kv_buffers, HookType.AROUND)
         HookRegistry.register(f"{target}.init_forward_metadata", before_init_forward_metadata, HookType.BEFORE)
@@ -787,7 +828,8 @@ def _install_w20_attn_res_safe(k32, w20, use_fused_add: bool) -> None:
             return (prefix_sum, prefix_sum) if addend is not None else prefix_sum
 
         if (
-            not prefix_sum.is_cuda
+            output_norm is None
+            or not prefix_sum.is_cuda
             or prefix_sum.dtype != prefix_sum.new_empty(0, dtype=prefix_sum.dtype).dtype
             or str(prefix_sum.dtype) != "torch.bfloat16"
             or prefix_sum.shape[-1] != 4352
@@ -940,21 +982,65 @@ def _install_w20_attn_res_safe(k32, w20, use_fused_add: bool) -> None:
         blocks = x.new_empty((x.size(0), self.num_blocks, x.size(1)))
         prefix_sum = x
         pending_add = None
-        for layer in self.layers:
+
+        capture_aux = bool(
+            getattr(self, "capture_aux_hidden_states", False)
+            and getattr(self, "layers_to_capture", None)
+        )
+        if not capture_aux:
+            for layer in self.layers:
+                prefix_sum, pending_add = _fused_layer_forward(
+                    layer, positions, prefix_sum, blocks, forward_batch, pending_add=pending_add
+                )
+            out, _ = _safe_attn_res(
+                prefix_sum,
+                blocks,
+                self.output_attn_res_norm,
+                self.output_attn_res_proj,
+                self.norm,
+                num_blocks=self.num_blocks,
+                block_write_idx=-1,
+                addend=pending_add,
+            )
+            return out
+
+        layers_to_capture = list(self.layers_to_capture)
+        capture_set = set(layers_to_capture)
+        recombine_last = bool(getattr(self, "eagle3_attn_res_recombine_last", True))
+        last_layer_idx = len(self.layers) - 1
+        aux_hidden_states = []
+
+        for idx, layer in enumerate(self.layers):
             prefix_sum, pending_add = _fused_layer_forward(
                 layer, positions, prefix_sum, blocks, forward_batch, pending_add=pending_add
             )
-        out, _ = _safe_attn_res(
+            if idx in capture_set:
+                if idx == last_layer_idx and recombine_last:
+                    # Placeholder replaced by pre-norm output_attn_res below.
+                    aux_hidden_states.append(None)
+                else:
+                    prefix_sum = prefix_sum if pending_add is None else (prefix_sum + pending_add)
+                    pending_add = None
+                    aux_hidden_states.append(prefix_sum)
+
+        x_recombined, _ = _safe_attn_res(
             prefix_sum,
             blocks,
             self.output_attn_res_norm,
             self.output_attn_res_proj,
-            self.norm,
+            None,
             num_blocks=self.num_blocks,
             block_write_idx=-1,
             addend=pending_add,
         )
-        return out
+        if (
+            recombine_last
+            and layers_to_capture[-1] == last_layer_idx
+            and aux_hidden_states
+        ):
+            aux_hidden_states[-1] = x_recombined
+        out = self.norm(x_recombined)
+        return out, aux_hidden_states
 
     k32.KimiK32FlashTextModel.forward = _fused_model_forward
     _record_active("w20:attn_res_fused_add")
@@ -1127,7 +1213,7 @@ def _install_coordinated_model_hooks() -> None:
                     rd_out, topk_output, gu_out, self.shared_experts, kdf
                 )
             else:
-                routed = self.experts(rd_out, topk_output)
+                routed = self._forward_experts(rd_out, topk_output)
 
             if shared is None:
                 if gu_out is not None and kdf is not None:
@@ -1645,6 +1731,95 @@ def _install_profile_hooks() -> None:
 # ---------------------------------------------------------------------------
 # Public Entrypoints
 # ---------------------------------------------------------------------------
+
+
+def _install_w30_step_profile_hooks() -> None:
+    if os.environ.get("W30_STEP_PROFILE", "0") != "1":
+        return
+    import json
+    import time
+    import torch
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    out_path = os.environ.get(
+        "W30_STEP_PROFILE_OUT",
+        "/tmp/w30_eagle3_dp8ep8/traces/step_profile_rank0.jsonl",
+    )
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    state = {"step": 0, "draft_ms": 0.0, "verify_ms": 0.0, "extend_ms": 0.0, "bs": 0}
+
+    def _is_rank0():
+        try:
+            import torch.distributed as dist
+            return (not dist.is_initialized()) or dist.get_rank() == 0
+        except Exception:
+            return True
+
+    def _time_gpu(fn, *args, **kwargs):
+        if not _is_rank0():
+            return fn(*args, **kwargs), 0.0
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        ev0.record()
+        res = fn(*args, **kwargs)
+        ev1.record()
+        torch.cuda.synchronize()
+        return res, float(ev0.elapsed_time(ev1))
+
+    def around_draft(original, self, batch, *args, **kwargs):
+        res, ms = _time_gpu(original, self, batch, *args, **kwargs)
+        state["draft_ms"] = ms
+        try:
+            state["bs"] = len(batch.seq_lens)
+        except Exception:
+            pass
+        return res
+
+    def around_verify(original, self, batch, *args, **kwargs):
+        res, ms = _time_gpu(original, self, batch, *args, **kwargs)
+        state["verify_ms"] = ms
+        return res
+
+    def around_draft_extend(original, self, batch, *args, **kwargs):
+        res, ms = _time_gpu(original, self, batch, *args, **kwargs)
+        state["extend_ms"] = ms
+        return res
+
+    def around_fbg(original, self, batch, *args, **kwargs):
+        if not _is_rank0() or batch.forward_mode.is_extend():
+            return original(self, batch, *args, **kwargs)
+        t0 = time.perf_counter()
+        state["draft_ms"] = 0.0
+        state["verify_ms"] = 0.0
+        state["extend_ms"] = 0.0
+        try:
+            state["bs"] = len(batch.seq_lens)
+        except Exception:
+            state["bs"] = 0
+        res = original(self, batch, *args, **kwargs)
+        torch.cuda.synchronize()
+        wall_ms = (time.perf_counter() - t0) * 1000.0
+        state["step"] += 1
+        rec = {
+            "step": state["step"],
+            "bs": state["bs"],
+            "wall_ms": round(wall_ms, 3),
+            "draft_ms": round(state["draft_ms"], 3),
+            "verify_ms": round(state["verify_ms"], 3),
+            "draft_extend_ms": round(state["extend_ms"], 3),
+            "other_ms": round(wall_ms - state["draft_ms"] - state["verify_ms"] - state["extend_ms"], 3),
+        }
+        with open(out_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+        return res
+
+    HookRegistry.register("sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker.draft", around_draft, HookType.AROUND)
+    HookRegistry.register("sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.verify", around_verify, HookType.AROUND)
+    HookRegistry.register("sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker._draft_extend_for_decode", around_draft_extend, HookType.AROUND)
+    HookRegistry.register("sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2.forward_batch_generation", around_fbg, HookType.AROUND)
+    _record_active("w30:step_profile")
+
+
 def install_pre_plugin() -> None:
     if _STATE["pre_installed"]:
         return
@@ -1655,6 +1830,7 @@ def install_pre_plugin() -> None:
         print(f"[k32_e2e_v2] WARN shared_kv pre-hook failed: {exc}", flush=True)
     try:
         _install_mqa_hooks()
+        _install_w30_step_profile_hooks()
     except Exception as exc:
         print(f"[k32_e2e_v2] WARN mqa pre-hook failed: {exc}", flush=True)
     try:

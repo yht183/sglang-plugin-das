@@ -25,6 +25,7 @@ _FAMILIES = {
         frozenset({
             "KimiK32FlashForConditionalGeneration",
             "KimiK32FlashForCausalLM",
+            "Eagle3KimiK32FlashForCausalLM",
         }),
     ),
 }

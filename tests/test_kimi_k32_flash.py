@@ -100,7 +100,11 @@ class KimiK32FlashOwnershipTests(unittest.TestCase):
         self.assertEqual(prefix, "hcu_sglang.models.kimi_k32_flash.")
         self.assertEqual(
             expected,
-            {"KimiK32FlashForConditionalGeneration", "KimiK32FlashForCausalLM"},
+            {
+                "KimiK32FlashForConditionalGeneration",
+                "KimiK32FlashForCausalLM",
+                "Eagle3KimiK32FlashForCausalLM",
+            },
         )
         tree = ast.parse((PACKAGE / "entries" / "__init__.py").read_text(encoding="utf-8"))
         found = set()

@@ -105,6 +105,27 @@ def around_get_compressed_moe_scheme(
     return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
 
 
+def around_get_compressed_moe_scheme_from_dict(
+    original: Callable[..., Any], compressed_config, scheme_dict, *args, **kwargs
+):
+    try:
+        return original(compressed_config, scheme_dict, *args, **kwargs)
+    except NotImplementedError as exc:
+        if not is_hcu() or "W8A8Int8 Fused MoE" not in str(exc):
+            raise
+        if not isinstance(scheme_dict, dict):
+            raise
+        weight_quant = scheme_dict.get("weights")
+        input_quant = scheme_dict.get("input_activations")
+        if not compressed_config._is_dynamic_token_w8a8(weight_quant, input_quant):
+            raise
+        from hcu_sglang.layers.quantization.compressed_w8a8_int8_moe import (
+            CompressedTensorsW8A8Int8MoE,
+        )
+
+        return CompressedTensorsW8A8Int8MoE(weight_quant, input_quant)
+
+
 def register_hooks() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -112,5 +133,11 @@ def register_hooks() -> None:
         "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
         "CompressedTensorsConfig.get_moe_scheme",
         around_get_compressed_moe_scheme,
+        HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.layers.quantization.compressed_tensors.compressed_tensors."
+        "CompressedTensorsConfig._get_moe_scheme_from_dict",
+        around_get_compressed_moe_scheme_from_dict,
         HookType.AROUND,
     )

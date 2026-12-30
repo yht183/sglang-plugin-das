@@ -1772,7 +1772,7 @@
     },
     {
       "target": "hcu_sglang/models/registry.py",
-      "target_sha256": "8af4b7998686416d708c4070985b197185b0ab5ce71574530bc22660d78f6869",
+      "target_sha256": "f85bf316de0a3ea9be1fd3f6d61295797686fd7422b9c10b4a1b1fa78b9515ca",
       "provenance": "original_plugin_adapter",
       "sources": [
         {
@@ -2172,7 +2172,7 @@
     },
     {
       "target": "hcu_sglang/models/kimi_k32_flash/entries/__init__.py",
-      "target_sha256": "6c336fdd4c9f5eb124789650c6c605d827ec73095dc133f838ac300b9cb4b02e",
+      "target_sha256": "918ab24c21a1cb043631063fea7247fa967e29f41bcdf9604b97e5960db512e9",
       "provenance": "original_plugin_adapter",
       "sources": [
         {

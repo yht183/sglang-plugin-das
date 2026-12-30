@@ -22,7 +22,7 @@ lightop_top_k_top_p_sampling_from_probs = None
 def _use_native_target_sampling(verify_input, batch, kwargs):
     if (
         batch.forward_mode.is_idle()
-        or batch.sampling_info.is_all_greedy
+        or getattr(batch.sampling_info, "is_all_greedy", getattr(batch.sampling_info, "all_greedy", False))
         or verify_input.tree_topk != 1
         or kwargs.get("watermark_state") is not None
     ):
