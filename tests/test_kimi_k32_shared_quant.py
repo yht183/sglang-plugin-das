@@ -13,7 +13,7 @@ class QuantMethod:
 class TestSharedQuant(unittest.TestCase):
     def setUp(self):
         path = Path(__file__).resolve().parents[1] / "hcu_sglang/models/kimi_k32_flash/prefill.py"
-        spec = importlib.util.spec_from_file_location("k32_prefill", path)
+        spec = importlib.util.spec_from_file_location("k32.prefill", path)
         self.target = importlib.util.module_from_spec(spec)
         tl = SimpleNamespace(constexpr=object())
 
@@ -23,7 +23,11 @@ class TestSharedQuant(unittest.TestCase):
             return fn if fn is not None else (lambda kernel: kernel)
 
         self.codes = Mock(return_value=(object(), object()))
+        self.fast = Mock(return_value=False)
+        self.project = Mock(return_value=None)
         modules = patch.dict("sys.modules", {
+            "k32.serving": SimpleNamespace(fast_prefill=self.fast),
+            "k32.k32_pad960": SimpleNamespace(project=self.project),
             "torch": SimpleNamespace(bfloat16="bf16"),
             "triton": SimpleNamespace(jit=jit, language=tl),
             "triton.language": tl,
@@ -48,6 +52,16 @@ class TestSharedQuant(unittest.TestCase):
             results = self.target.project_with_shared_quant(self.x, *args)
             self.assertEqual(results, tuple((p, self.codes.return_value) for p in args))
         self.assertEqual(self.codes.call_count, 2)
+
+    def test_prefill_triple_projection_and_fallback(self):
+        self.fast.return_value = True
+        args = tuple(self.layers)
+        codes = self.codes.return_value
+        baseline = self.target.project_with_shared_quant(self.x, *args)
+        self.project.assert_called_once_with(self.x, args, codes)
+        self.assertEqual(baseline, tuple((layer, codes) for layer in args))
+        self.project.return_value = (1, 2, 3)
+        self.assertEqual(self.target.project_with_shared_quant(self.x, *args), (1, 2, 3))
 
     def test_prequantized_projections_skip_requantization(self):
         args = self.layers[:2]

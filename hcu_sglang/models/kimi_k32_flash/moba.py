@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
-
 import torch
 from torch import nn
 
@@ -15,7 +13,7 @@ from sglang.srt.runtime_context import get_parallel
 
 from . import VERIFY_WIDTH
 from .layout import query_layout, query_slice
-from .serving import benchmark_mode, fast_prefill
+from .serving import benchmark_mode, benchmark_seed, fast_prefill
 
 
 def _round_float(x, mantissa, min_exponent, limit):
@@ -40,6 +38,14 @@ def _nvfp4_values(key):
 
 
 def _routing_values(x, *, query):
+    if (fast_prefill()
+            and x.is_cuda and x.dtype == torch.float32 and x.is_contiguous()
+            and x.numel() and x.size(-1) == 256
+            and not torch.cuda.is_current_stream_capturing()
+            and getattr(torch.cuda.get_device_properties(x.device), "gcnArchName", "").startswith("gfx936")):
+        from .k32_route_pack import pack
+        return pack(x, query)
+
     groups = x.unflatten(-1, (-1, 32))
     peak = groups.abs().amax(-1, keepdim=True).clamp_min(1e-4)
     scale = torch.exp2(torch.ceil(torch.log2(peak / (448 if query else 6))))
@@ -191,7 +197,7 @@ class KimiK32MoBA(nn.Module):
         self.benchmark = benchmark_mode()
         self.fast = fast_prefill() and not draft
         self.paged_prefill = (
-            self.fast and os.getenv("HCU_K32_PAGED_MOBA") == "1"
+            self.fast
             and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                         "gcnArchName", "").startswith("gfx936")
         )
@@ -256,7 +262,7 @@ class KimiK32MoBA(nn.Module):
             from .paged_moba import paged_context
 
             context = paged_context(
-                q, k_cache, v_cache, table, batch.req_pool_indices, widths, prefixes, lo, hi, _routing_values,
+                q, k_cache, v_cache, table, batch.req_pool_indices, widths, prefixes, lo, hi, _routing_values, group.world_size,
             )
         if context is None:
             requests = batch.req_pool_indices_cpu
@@ -286,7 +292,7 @@ class KimiK32MoBA(nn.Module):
     def forward(self, x, batch):
         k = self.key(x)[0].unsqueeze(1)
         if self.benchmark and self.generator is None:
-            self.generator = torch.Generator(device=x.device).manual_seed(self.seed)
+            self.generator = torch.Generator(device=x.device).manual_seed(benchmark_seed(self.seed, split=True))
         if self.fast and batch.forward_mode.is_extend_without_speculative():
             return self._prefill(x, batch, self._rotate(k))
         q = self._query(x)

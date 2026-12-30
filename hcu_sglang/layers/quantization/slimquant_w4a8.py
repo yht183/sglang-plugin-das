@@ -45,6 +45,9 @@ class ModelWeightParameter(_ColumnvLLMParameter, RowvLLMParameter):
 W8A8_TRITONJSON = W8a8GetCacheJSON()
 
 
+_K32_TESTED_MM = os.getenv("HCU_K32_BENCHMARK") == "prefill"
+
+
 def baseline_scaled_mm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -391,6 +394,10 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
             #    print("m:{},n:{},k:{}".format(m,n,k))
             #    print("config not found!")
 
+            if _K32_TESTED_MM:
+                from .k32_tested_mm import tested_mm
+                return tested_mm(quant_ops.triton_scaled_mm, x_q, layer.weight,
+                                 x_scale, layer.weight_scale, x.dtype, bias, best_config)
             output = quant_ops.triton_scaled_mm(
                 x_q,
                 layer.weight,

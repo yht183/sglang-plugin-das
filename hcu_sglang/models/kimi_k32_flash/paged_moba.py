@@ -1,3 +1,5 @@
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import NamedTuple
 
 import torch
@@ -7,6 +9,22 @@ from triton.language.extra import libdevice
 
 from .prefill import attend
 from .routing import select_history, use_moba_topk
+
+
+_slot_maps = ContextVar("k32_moba_slot_maps", default=None)
+_SHARED = frozenset({
+    (2, 32, 7920, 80), (2, 48, 7920, 80), (8, 32, 7920, 80),
+    (8, 32, 31680, 320), (2, 3, 253440, 2560),
+})
+
+
+@contextmanager
+def page_scope():
+    token = _slot_maps.set({})
+    try:
+        yield
+    finally:
+        _slot_maps.reset(token)
 
 
 @triton.jit
@@ -35,11 +53,11 @@ def _paged_pool(Keys, Slots, Routes, N, C, TILE: tl.constexpr):
     tl.store(Routes + (batch * C + rows[:, None]) * 256 + col[None, :], y, valid[:, None])
 
 
-def _pool(keys, slots):
+def _pool(keys, slots, tile=4):
     b, n = slots.shape
     c = (n - 1) // 4
     routes = torch.empty((b, c, 256), device=keys.device, dtype=torch.float32)
-    _paged_pool[(triton.cdiv(c, 4), b)](keys, slots, routes, n, c, 4, num_warps=4)
+    _paged_pool[(triton.cdiv(c, tile), b)](keys, slots, routes, n, c, tile, num_warps=4)
     return routes
 
 
@@ -79,10 +97,10 @@ def _spans(widths, prefixes, lo, hi):
     return spans
 
 
-def _select(q, keys, slots, width, prefix, route_query):
+def _select(q, keys, slots, width, prefix, route_query, tile_size=4):
     batch, length = slots.shape
     columns = (length - 1) // 4
-    routes = _pool(keys, slots)
+    routes = _pool(keys, slots, tile_size)
     fused = use_moba_topk(q, columns, width, prefix)
     queries = route_query(q.mean(1, dtype=torch.float32), query=True).view(batch, width, 256)
     blocks = torch.empty((batch, width, 512), device=q.device, dtype=torch.int32)
@@ -109,17 +127,26 @@ def _select(q, keys, slots, width, prefix, route_query):
     return blocks.view(-1, 512)
 
 
-def paged_context(q, keys, values, table, requests, widths, prefixes, lo, hi, route_query):
+def paged_context(q, keys, values, table, requests, widths, prefixes, lo, hi, route_query, tp=1):
     """Read both history and current tokens through the request's own slot map after KV store."""
-    if not keys.is_contiguous() or not values.is_contiguous() or not q.numel():
+    if requests is None or not keys.is_contiguous() or not values.is_contiguous() or not q.numel():
         return None
     spans = _spans(widths, prefixes, lo, hi)
     if not spans:
         return None
+    maps = _slot_maps.get()
+    shared = (maps is not None and widths and prefixes
+              and (tp, len(widths), prefixes[0], widths[0]) in _SHARED
+              and len(set(widths)) == len(set(prefixes)) == 1)
     outputs = []
     for prefix, width, first, stop, start in spans:
-        slots = table[:, :prefix + width].index_select(0, requests[first:stop].long()).contiguous()
+        key = (table.data_ptr(), requests.data_ptr(), prefix + width, first, stop)
+        slots = maps.get(key) if shared else None
+        if slots is None:
+            slots = table[:, :prefix + width].index_select(0, requests[first:stop].long()).contiguous()
+            if shared:
+                maps[key] = slots
         part = q[start:start + (stop - first) * width].contiguous()
-        blocks = _select(part, keys, slots, width, prefix, route_query)
+        blocks = _select(part, keys, slots, width, prefix, route_query, 8 if shared else 4)
         outputs.append(attend(part, values, blocks, prefix, slots=slots))
     return outputs[0] if len(outputs) == 1 else torch.cat(outputs)

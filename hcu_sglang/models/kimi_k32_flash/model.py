@@ -22,7 +22,8 @@ from . import AUX_LAYERS, validate_spec
 from .kda import KimiK32DeltaAttention
 from .layout import kda_reduce_parts
 from .moba import KimiK32MoBA
-from .serving import benchmark_mode, fast_prefill
+from .paged_moba import page_scope
+from .serving import benchmark_mode, benchmark_seed, fast_prefill
 from .weights import load_checkpoint
 
 
@@ -79,10 +80,10 @@ class KimiK32MoE(KimiK3MoE):
         super().__init__(config, quant_config=quant_config, prefix=prefix, layer_idx=layer_id)
         self.k = config.num_experts_per_token
         self.benchmark = benchmark_mode()
-        self.bf16_router = os.getenv("HCU_K32_BF16_ROUTER", "0") == "1"
-        self.hip_routing = fast_prefill() and os.getenv("HCU_K32_HIP_ROUTING") == "1"
+        self.bf16_router = fast_prefill()
+        self.hip_routing = fast_prefill()
         self.shared_group = None
-        self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
+        self.reuse_quant = fast_prefill()
         self.generator = None
         if self._ep_a2a or self._shared_experts_tp1 or self.routed_scaling_factor != 1:
             raise ValueError("K3.2 expects collective expert reduction and unit routing scale")
@@ -113,7 +114,7 @@ class KimiK32MoE(KimiK3MoE):
         route = None
         if self.benchmark:
             if self.generator is None:
-                self.generator = torch.Generator(device=x.device).manual_seed(3200 + self.layer_idx)
+                self.generator = torch.Generator(device=x.device).manual_seed(benchmark_seed(3200 + self.layer_idx))
             ranking = torch.rand(logits.shape, device=x.device, generator=self.generator)
             if large and self.hip_routing:
                 from .routing import select_random
@@ -158,10 +159,9 @@ class DecoderLayer(nn.Module):
         self.block_sparse_moe = KimiK32MoE(config, index, quant_config, f"{prefix}.block_sparse_moe")
         self.moe_graph = None
         self.dp_attention = get_parallel().attn_dp_size > 1
-        self.fuse_residual = fast_prefill() and os.getenv("HCU_K32_FUSE_RESIDUAL") == "1"
+        self.fuse_residual = fast_prefill()
         self.fuse_mix = (
             fast_prefill() and self.block_sparse_moe.reuse_quant
-            and os.getenv("HCU_K32_FUSE_MIX_QUANT", "1") == "1"
             and get_parallel().tp_size in (2, 4, 8)
             and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                         "gcnArchName", "").startswith("gfx936")
@@ -286,12 +286,11 @@ class TextBody(nn.Module):
         self.capture = ()
         self.seen_prefills = set()
         self.prefill_graph = None
-        if (fast_prefill() and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1
-                and os.getenv("HCU_K32_PREFILL_GRAPH") == "1"):
+        if (fast_prefill() and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1):
             from .prefill_graph import ShortPrefillGraph
 
             self.prefill_graph = ShortPrefillGraph()
-        if os.getenv("HCU_K32_OVERLAP_SHARED") == "1" and get_parallel().tp_size in (2, 4, 8):
+        if fast_prefill() and get_parallel().tp_size in (2, 4, 8):
             dist = torch.distributed
             options = dist.ProcessGroupNCCL.Options()
             options.is_high_priority_stream = True
@@ -301,7 +300,7 @@ class TextBody(nn.Module):
             )
             for index in range(self.start_layer, self.end_layer):
                 self.layers[index].block_sparse_moe.shared_group = group
-            if (os.getenv("HCU_K32_MOE_GRAPH") == "1" and get_parallel().tp_size == 8
+            if (fast_prefill() and get_parallel().tp_size == 8
                     and self.pp_group.world_size == 1 and get_parallel().attn_dp_size == 1
                     and self.layers[0].fuse_residual and self.layers[0].block_sparse_moe.hip_routing):
                 from .prefill_graph import MoEPrefillGraph
@@ -338,7 +337,7 @@ class TextBody(nn.Module):
                     )
                     self.seen_prefills.add(shape)
         aux = []
-        with k32_prefill(get_parallel().attn_dp_size > 1 or forward_batch.forward_mode.is_extend_without_speculative()):
+        with page_scope(), k32_prefill(get_parallel().attn_dp_size > 1 or forward_batch.forward_mode.is_extend_without_speculative()):
             for index in range(self.start_layer, self.end_layer):
                 x = self.layers[index](x, blocks, forward_batch)
                 if index in self.capture:

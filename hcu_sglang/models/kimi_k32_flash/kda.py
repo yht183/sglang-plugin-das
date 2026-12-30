@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import os
+from importlib.util import find_spec
 
 import torch
 from torch import nn
@@ -33,10 +33,10 @@ class KimiK32DeltaAttention(nn.Module):
             raise ValueError("K3.2 requires whole KDA heads per TP rank")
         self.local_heads = heads // linear_attn_tp_size()
         self.v_dim = v
-        self.reuse_quant = fast_prefill() and os.getenv("HCU_K32_REUSE_QUANT", "1") == "1"
+        self.reuse_quant = fast_prefill()
         self.fuse_conv = (
-            fast_prefill() and os.getenv("HCU_K32_FUSE_QKV_CONV", "1") == "1"
-            and os.getenv("HCU_K32_NATIVE_FLASHKDA") == "1"
+            fast_prefill()
+            and find_spec("flash_kda") is not None
             and linear_attn_tp_size() in (2, 4, 8)
             and getattr(torch.cuda.get_device_properties(torch.cuda.current_device()),
                         "gcnArchName", "").startswith("gfx936")
@@ -109,7 +109,7 @@ class KimiK32DeltaAttention(nn.Module):
         if self.fuse_conv and x.size(0) >= 1024:
             from .conv import conv_prefill
 
-            y = conv_prefill(self.attn, batch, q, k, v, forget, beta)
+            y = conv_prefill(self.attn, batch, q, k, v, forget, beta, packed=True)
         if y is None:
             y = self.attn(batch, mixed_qkv=torch.cat((q, k, v), dim=-1), a=forget, b=beta)
         hidden = self.o_norm(y, gate).squeeze(0).flatten(1)

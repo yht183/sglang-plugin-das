@@ -106,7 +106,7 @@ class ConsumerTests(unittest.TestCase):
                     self.assertEqual(entry(), "private")
                     raise RuntimeError("test")
             self.assertIs(entry(), baseline)
-        with patch.dict("os.environ", HCU_K32_HUMMING="0"), TARGET.k32_prefill(True):
+        with TARGET.k32_prefill(False):
             self.assertIs(entry(), baseline)
 
     def test_down_projection_consumes_fused_codes_and_scales(self):

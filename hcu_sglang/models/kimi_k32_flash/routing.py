@@ -126,8 +126,13 @@ def _moba_library():
     return lib
 
 
+@functools.cache
+def _compiler_available():
+    return bool(os.getenv("HIPCC") or shutil.which("hipcc"))
+
+
 def use_moba_topk(q, columns, width, prefix):
-    return (os.getenv("HCU_K32_MOBA_TOPK") == "1" and 4096 <= columns < 65536
+    return (16384 <= columns < 65536 and _compiler_available()
             and width >= 64 and prefix >= 2048 and q.is_cuda
             and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0] == "gfx936"
             and not torch.cuda.is_current_stream_capturing())

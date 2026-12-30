@@ -140,7 +140,6 @@ _BUILTIN_RECIPES = {
         "env": {
             "SGLANG_USE_INT4_W4A8": "1",
             "SGLANG_W4A8_TPMOE_BACKEND": "aiter",
-            "HCU_K32_NATIVE_FLASHKDA": "1",
         },
     },
     "kimi-k3-w4a8.yaml": {

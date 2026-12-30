@@ -11,7 +11,7 @@ from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
     check_weight_bytes, draft_config, plan_weights,
 )
 from hcu_sglang.models.kimi_k32_flash.serving import (
-    around_admit, benchmark_prefix, benchmark_span, set_effort,
+    around_admit, benchmark_prefix, benchmark_seed, benchmark_span, set_effort,
 )
 from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count, stage_owns
 
@@ -70,6 +70,39 @@ class ChunkedBenchmarkTests(unittest.TestCase):
             extra_key=f"k32-benchmark-{hit}", prefix_len=start, origin_input_ids=range(32000),
             output_ids=[], retracted_stain=False,
         )
+
+    def test_prefill_budget_tracks_context_and_suffix(self):
+        config = SimpleNamespace(tp_size=2, pp_size=2)
+        context = SimpleNamespace(get_parallel=lambda: config)
+        with patch.dict("sys.modules", {"sglang.srt.runtime_context": context}):
+            for n, s, limit, expected in (
+                (8000, 80, None, 48), (32000, 320, None, 24),
+                (128000, 1280, None, 6), (256000, 2560, None, 3),
+                (1000000, 10000, None, 1), (32000, 4000, None, 2),
+                (32000, 320, 4, 4), (32000, 32000, None, None),
+            ):
+                req = self.request(n - s)
+                req.origin_input_ids = range(n)
+                adder = SimpleNamespace(rem_chunk_tokens=16384, can_run_list=[],
+                                        prefill_max_requests=limit)
+                around_admit(lambda *args: False, adder, req)
+                self.assertEqual(adder.rem_chunk_tokens, 16384)
+                self.assertEqual(adder.prefill_max_requests, expected)
+            config.tp_size = 4
+            around_admit(lambda *args: False, adder, self.request(31680))
+            self.assertIsNone(adder.prefill_max_requests)
+
+    def test_replica_seeds_and_dp_groups(self):
+        config = SimpleNamespace(random_seed=100, attn_dp_rank=0)
+        context = SimpleNamespace(get_device=lambda: config, get_parallel=lambda: config)
+        with patch.dict("sys.modules", {"sglang.srt.runtime_context": context}):
+            seed = benchmark_seed(7)
+            config.attn_dp_rank = 1
+            self.assertEqual(benchmark_seed(7), seed)
+            group = benchmark_seed(7, split=True)
+            self.assertNotEqual(seed, group)
+            config.random_seed += 1
+            self.assertNotIn(benchmark_seed(7), (seed, group))
 
     def test_admission_charges_only_computed_rows(self):
         for chunk in (8196, 16392, 32768):
@@ -182,7 +215,7 @@ class KimiK32MetadataTests(unittest.TestCase):
     def test_prefill_recipe(self):
         recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
         self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
-        self.assertEqual(recipe["env"]["HCU_K32_NATIVE_FLASHKDA"], "1")
+        self.assertNotIn("HCU_K32_NATIVE_FLASHKDA", recipe["env"])
         self.assertIn("gfx936", recipe["hcu_archs"])
         args = recipes.parse_launch_args(
             "--tp 8 --quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton".split()

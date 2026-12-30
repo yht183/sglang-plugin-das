@@ -1,5 +1,5 @@
 import logging
-import os
+from importlib.util import find_spec
 
 import torch
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -24,7 +24,7 @@ def graph_key(batch, input_ids, positions, embeds):
 
 class ShortPrefillGraph:
     def __init__(self):
-        if os.getenv("HCU_K32_NATIVE_FLASHKDA") != "1":
+        if find_spec("flash_kda") is None:
             raise ValueError("Short prefill graphs require native K64V128 FlashKDA")
         self.stream = torch.cuda.Stream()
         self.entries = {}

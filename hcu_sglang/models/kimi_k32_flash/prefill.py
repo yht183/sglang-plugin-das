@@ -1,3 +1,5 @@
+from itertools import accumulate
+
 import torch
 import triton
 import triton.language as tl
@@ -24,19 +26,36 @@ def project_with_shared_quant(x, *layers, codes=None):
         codes = shared_quant(x, *layers)
     if codes is None:
         return tuple(layer(x)[0] for layer in layers)
+    if len(layers) == 3 and x.size(1) == 960:
+        from .serving import fast_prefill
+
+        if fast_prefill():
+            from .k32_pad960 import project
+            result = project(x, layers, codes)
+            if result is not None:
+                return result
     return tuple(layer.quant_method.apply(layer, x, input_quant_args=codes) for layer in layers)
 
 
-def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets):
+def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets, *,
+               extend_seq_lens_cpu=None):
     import flash_kda
 
     out = torch.empty_like(v, memory_format=torch.contiguous_format)
     cu = offsets.to(dtype=torch.int64).contiguous() if indices.numel() > 1 else None
+    cu_cpu = None
+    if cu is not None and isinstance(extend_seq_lens_cpu, (list, tuple)):
+        lengths = extend_seq_lens_cpu
+        if len(lengths) == indices.numel() and all(isinstance(n, int) and n >= 0 for n in lengths):
+            offsets_cpu = list(accumulate(lengths, initial=0))
+            if offsets_cpu[-1] == q.shape[1]:
+                cu_cpu = offsets_cpu
     flash_kda.fwd(
         q.contiguous(), k.contiguous(), v.contiguous(), g.to(q.dtype).contiguous(),
         beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.float().contiguous(),
         dt_bias.reshape(-1, 64).float().contiguous(), -5.0, states, states,
-        cu_seqlens=cu, state_indices=indices.reshape(-1).int().contiguous(),
+        cu_seqlens=cu, cu_seqlens_cpu=cu_cpu,
+        state_indices=indices.reshape(-1).int().contiguous(),
     )
     return out
 

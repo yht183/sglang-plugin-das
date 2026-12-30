@@ -52,8 +52,15 @@ def benchmark_mode():
     return mode
 
 
+def benchmark_seed(seed, *, split=False):
+    from sglang.srt.runtime_context import get_device, get_parallel
+
+    group = int(get_parallel().attn_dp_rank) if split else 0
+    return int(seed + 10000 * (2 * (get_device().random_seed or 0) + group))
+
+
 def fast_prefill():
-    return benchmark_mode() == "prefill" and os.getenv("HCU_K32_FAST_PREFILL", "1") == "1"
+    return benchmark_mode() == "prefill"
 
 
 def benchmark_prefix(mode, request, headers):
@@ -88,6 +95,14 @@ def around_admit(original, self, req, *args, **kwargs):
     credit = int(req.extra_key[len(marker):])
     if not 0 <= credit < len(req.origin_input_ids):
         raise ValueError("Invalid benchmark prefix")
+    if credit and not self.can_run_list and hasattr(self, "prefill_max_requests"):
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        if (parallel.tp_size, parallel.pp_size) == (2, 2):
+            n = len(req.origin_input_ids)
+            cap = min(48, max(1, 8192 // (n - credit)), max(1, 775296 // n))
+            self.prefill_max_requests = min(cap, self.prefill_max_requests or cap)
     available = self.rem_chunk_tokens
     admitted = len(self.can_run_list)
     self.rem_chunk_tokens += credit

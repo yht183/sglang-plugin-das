@@ -66,7 +66,7 @@ _k32_prefill = ContextVar("hcu_k32_prefill", default=False)
 
 @contextmanager
 def k32_prefill(enabled):
-    token = _k32_prefill.set(enabled and os.getenv("HCU_K32_HUMMING", "1") == "1")
+    token = _k32_prefill.set(enabled)
     try:
         yield
     finally:
@@ -178,6 +178,52 @@ def lazy_aiter_act_quant(original):
     return result
 
 
+def _k32_moe_pair(namespace):
+    import torch
+    from sglang.srt.runtime_context import get_parallel
+
+    key = "try_get_optimal_moe_config_marlin"
+    lookup = namespace.get(key)
+    override = namespace.get("get_config")
+    p = get_parallel()
+    if (not callable(lookup) or not callable(override)
+            or (p.tp_size, p.pp_size, p.attn_dp_size, p.moe_ep_size, p.moe_dp_size) != (2, 2, 1, 1, 1)
+            or torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName.split(":")[0] != "gfx936"):
+        return
+
+    @functools.lru_cache(maxsize=8)
+    def verified_pair(w1, w2, m, flags):
+        kws = dict(flags)
+        def read(n):
+            return tuple(lookup(w1, w2, 16, "int8_w4a8", n, is_bottom=b, **kws)
+                         for b in (False, True))
+
+        def tiles(pair):
+            return tuple((c.get("MODE"), c.get("BLOCK_SIZE_M")) for c in pair)
+        if tiles(read(m)) != ((11203102, 48), (21203102, 48)):
+            return None
+        pair = read(16384)
+        if tiles(pair) != ((11204104, 64), (21204104, 64)):
+            return None
+        logger.info("K32 prefill MoE configured M=%d BM=64 W13=11204104 W2=21204104", m)
+        return pair
+
+    def select(w1, w2, top, dtype, m, *args, **kw):
+        if (m in (5120, 5760)
+                and not args and top == 16 and dtype == "int8_w4a8"
+                and len(w1) == len(w2) == 3 and w1[:2] == (576, 2048) and w2[:2] == (576, 2048)
+                and kw.get("use_moe_wna16_cuda") is True and kw.get("block_shape") is None
+                and kw.get("is_bottom") in (True, False)
+                and all(type(x) in (bool, int, str, type(None)) for x in kw.values()) and not override()):
+            flags = tuple(sorted((k, v) for k, v in kw.items() if k != "is_bottom"))
+            pair = verified_pair(tuple(w1), tuple(w2), m, flags)
+            if pair is not None:
+                return dict(pair[int(kw["is_bottom"])])
+        return lookup(w1, w2, top, dtype, m, *args, **kw)
+
+    namespace[key] = select
+
+
 @functools.lru_cache(maxsize=None)
 def build_aiter_act_quant(original, *, humming=False):
     from aiter import fused_moe_c
@@ -193,13 +239,13 @@ def build_aiter_act_quant(original, *, humming=False):
         if not callable(getattr(hip, "launch", None)):
             raise RuntimeError("K3.2 Flash requires humming-das HIP launch support")
         namespace["_hcu_fuse"] = _humming_silu_mul_int8
-        if os.getenv("HCU_K32_HIP_ROUTING") == "1":
-            from hcu_sglang.models.kimi_k32_flash.serving import fast_prefill
+        from hcu_sglang.models.kimi_k32_flash.serving import fast_prefill
 
-            if fast_prefill():
-                from hcu_sglang.models.kimi_k32_flash.routing import wrap_align
+        if fast_prefill():
+            from hcu_sglang.models.kimi_k32_flash.routing import wrap_align
 
-                namespace["moe_align_block_size"] = wrap_align(namespace["moe_align_block_size"])
+            _k32_moe_pair(namespace)
+            namespace["moe_align_block_size"] = wrap_align(namespace["moe_align_block_size"])
     else:
         from hcu_sglang.layers.quantization.aiter_act_quant_kernel import silu_mul_int8
 

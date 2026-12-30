@@ -62,7 +62,7 @@ class TestK32PrefillGraph(unittest.TestCase):
             layers=[SimpleNamespace(block_sparse_moe=SimpleNamespace(generator="rng"))],
             _forward_layers=self.forward,
         )
-        with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="1"):
+        with patch.object(self.target, "find_spec", return_value=object()):
             self.runner = self.target.ShortPrefillGraph()
 
     def forward(self, ids, positions, batch, embeds):
@@ -110,7 +110,7 @@ class TestK32PrefillGraph(unittest.TestCase):
             with patch.dict(vars(self.batch), kw):
                 self.invoke()
             self.assertEqual(self.runner.entries, {})
-        with patch.dict(os.environ, HCU_K32_NATIVE_FLASHKDA="0"):
+        with patch.object(self.target, "find_spec", return_value=None):
             with self.assertRaises(ValueError):
                 self.target.ShortPrefillGraph()
 

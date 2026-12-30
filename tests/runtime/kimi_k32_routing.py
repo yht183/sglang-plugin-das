@@ -43,7 +43,6 @@ class K32RoutingTests(unittest.TestCase):
                 parts.append(_prefill_attention(q[left - skip:right - skip], keys[selected, 0], values[selected, 0]))
             torch.testing.assert_close(actual, torch.cat(parts), rtol=0, atol=0)
 
-    @patch.dict("os.environ", HCU_K32_MOBA_TOPK="1")
     def test_moba_topk_causal_order(self):
         from hcu_sglang.models.kimi_k32_flash.paged_moba import _tile
         from hcu_sglang.models.kimi_k32_flash.routing import select_history, use_moba_topk
@@ -52,7 +51,7 @@ class K32RoutingTests(unittest.TestCase):
                                      (1, 2560, 256000), (1, 65, 262144)):
             prefix, columns = length - width, (length - 1) // 4
             blocks = torch.full((batch, width, 512), -1, device="cuda", dtype=torch.int32)
-            self.assertTrue(use_moba_topk(blocks, columns, width, prefix))
+            self.assertEqual(use_moba_topk(blocks, columns, width, prefix), columns >= 16384)
             tile = _tile(columns)
             for start in range(0, width, tile):
                 rows = min(width - start, tile)
@@ -70,8 +69,7 @@ class K32RoutingTests(unittest.TestCase):
                 self.assertTrue((blocks[:, start + rows:] == -1).all())
         for n, w, p in ((4095, 80, 16304), (32000, 63, 127937), (65536, 256, 261889), (8000, 1024, 0)):
             self.assertFalse(use_moba_topk(blocks, n, w, p))
-        with patch.dict("os.environ", HCU_K32_MOBA_TOPK="0"):
-            self.assertFalse(use_moba_topk(blocks, 31999, 1280, 126720))
+        self.assertFalse(use_moba_topk(blocks, 7999, 320, 31680))
 
     def test_conv_prefill(self):
         from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
@@ -95,6 +93,57 @@ class K32RoutingTests(unittest.TestCase):
                     ).t()
                     self.assertTrue(torch.equal(y, expected))
                 self.assertTrue(torch.equal(cache, reference))
+
+    def test_packed_convolution(self):
+        from sglang.srt.layers.attention.mamba.causal_conv1d import causal_conv1d_fn
+
+        for width, n, count in ((2048, 320, 18), (1024, 1280, 5), (512, 81, 16)):
+            widths = (width, width, width * 2)
+            idx = torch.randperm(count + 2, device="cuda", dtype=torch.int32)[:count]
+            prefix = torch.arange(count, device="cuda", dtype=torch.int32) * 2048
+            offsets = torch.arange(count + 1, device="cuda", dtype=torch.int32) * n
+            cache = torch.randn((count + 2, 3, width * 4), device="cuda", dtype=torch.bfloat16)
+            reference = cache.clone()
+            weight = torch.randn((4 * width, 4), device="cuda")
+            for _ in range(2):
+                xs = [torch.randn((count * n, d), device="cuda", dtype=cache.dtype) for d in widths]
+                out = convolve(*xs, weight, cache, idx, prefix, count=count)
+                states = reference.transpose(1, 2).split(widths, dim=1)
+                for x, w, state, actual in zip(xs, weight.split(widths), states, out):
+                    expected = causal_conv1d_fn(
+                        x.t(), w, activation="silu", conv_states=state, cache_indices=idx,
+                        query_start_loc=offsets, has_initial_state=prefix > 0, seq_lens_cpu=[n] * count,
+                    ).t()
+                    self.assertTrue(torch.equal(expected, actual))
+                self.assertTrue(torch.equal(reference, cache))
+                prefix += n
+
+    def test_pack_and_reuse(self):
+        from hcu_sglang.models.kimi_k32_flash import moba, paged_moba
+
+        for query in (False, True):
+            x = torch.randn((1, 319, 256), device="cuda")
+            x[:, 0].zero_()
+            with patch.object(moba, "fast_prefill", return_value=False):
+                reference = moba._routing_values(x, query=query)
+            with patch.object(moba, "fast_prefill", return_value=True):
+                self.assertTrue(torch.equal(moba._routing_values(x, query=query), reference))
+
+        batch, n, width = 32, 8000, 80
+        table = torch.randperm(batch * n, device="cuda", dtype=torch.int32).view(batch, n)
+        ids = torch.randperm(batch, device="cuda", dtype=torch.int32)
+        keys = torch.randn((batch * n, 1, 256), device="cuda", dtype=torch.bfloat16)
+        q = torch.randn((batch * width // 2, 32, 256), device="cuda", dtype=keys.dtype)
+        args = q, keys, keys, table, ids, [width] * batch, [n - width] * batch, 0, len(q), moba._routing_values
+        for _ in range(2):
+            expected = paged_moba.paged_context(*args)
+            with paged_moba.page_scope():
+                for _ in range(2):
+                    out = paged_moba.paged_context(*args, tp=2)
+                    self.assertTrue(torch.equal(out, expected))
+                    self.assertTrue(paged_moba._slot_maps.get())
+            self.assertIsNone(paged_moba._slot_maps.get())
+            ids.copy_(ids.roll(1))
 
     def test_conv_guards(self):
         q = torch.randn((1024, 512), device="cuda", dtype=torch.bfloat16)

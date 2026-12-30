@@ -293,11 +293,11 @@
       "source": "python/sglang/srt/layers/attention/linear/kernels/kda_hcu.py",
       "owned": "hcu_sglang/layers/attention/linear/kda_hcu.py",
       "source_ast_sha256": "a757b03f7623c6c4449073ca597ec85441870ee56cf123325300826e2bd89f1f",
-      "owned_ast_sha256": "8482825e9ce4506640e04ff13c99a3e09acbb621d079112278ffea1c3728e105",
+      "owned_ast_sha256": "7c4d974e967c335fbd372bc06f3497ce42c408eeb975e4e132a27bcf979b79dd",
       "callers": [
         "hcu_sglang/layers/attention/linear/kda_backend.py"
       ],
-      "adaptation": "GLM-5.3 KDA TileLang verify consumes replay rings and pending accepted lengths. Allow FlashKDA prefill with raw beta and slot-based state updates on HCU. Allow K3.2 single-sequence Prefill to opt into zero-padded 64-wide keys with the original scale and a private 128-wide work state. Add optional native K64 V128 prefill on gfx936 with indexed in-place states and device sequence offsets. Remove the padded K3.2 branch and allow native single-sequence short prefill graph capture with explicit benchmark opt-in."
+      "adaptation": "GLM-5.3 KDA TileLang verify consumes replay rings and pending accepted lengths. Allow FlashKDA prefill with raw beta and slot-based state updates on HCU. Allow K3.2 single-sequence Prefill to opt into zero-padded 64-wide keys with the original scale and a private 128-wide work state. Add optional native K64 V128 prefill on gfx936 with indexed in-place states and device sequence offsets. Remove the padded K3.2 branch and allow native single-sequence short prefill graph capture with explicit benchmark opt-in. Forward host extend lengths for packed K3.2 prefill without copying device offsets to the host."
     },
     {
       "source": "python/sglang/srt/layers/quantization/slimquant_w4a8_marlin.py",

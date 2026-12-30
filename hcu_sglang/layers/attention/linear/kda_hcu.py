@@ -1,4 +1,5 @@
 import os
+from importlib.util import find_spec
 from typing import Optional
 
 import torch
@@ -91,7 +92,7 @@ class HcuKDAKernel(LinearAttnKernelBase):
             beta = beta.reshape(1, q.shape[1], -1)
             scale = kwargs.get("beta_scale", 1.0)
             batch = kwargs.get("forward_batch")
-            native = q.shape[-1] == 64 and os.getenv("HCU_K32_NATIVE_FLASHKDA") == "1"
+            native = q.shape[-1] == 64 and find_spec("flash_kda") is not None
             if (
                 native and v.shape[-1] == 128
                 and not return_intermediate_state and scale == 1.0
@@ -105,8 +106,7 @@ class HcuKDAKernel(LinearAttnKernelBase):
                 and (
                     not torch.cuda.is_current_stream_capturing()
                     or (batch.batch_size == 1
-                        and os.getenv("HCU_K32_BENCHMARK") == "prefill"
-                        and os.getenv("HCU_K32_PREFILL_GRAPH") == "1")
+                        and os.getenv("HCU_K32_BENCHMARK") == "prefill")
                 )
                 and ssm_states.is_contiguous()
                 and ssm_states.dtype in (torch.float32, torch.bfloat16)
@@ -118,7 +118,10 @@ class HcuKDAKernel(LinearAttnKernelBase):
             ):
                 from hcu_sglang.models.kimi_k32_flash.prefill import native_kda
 
-                out = native_kda(q, k, v, g, beta, A_log, dt_bias, ssm_states, cache_indices, query_start_loc)
+                out = native_kda(
+                    q, k, v, g, beta, A_log, dt_bias, ssm_states, cache_indices, query_start_loc,
+                    extend_seq_lens_cpu=getattr(batch, "extend_seq_lens_cpu", None),
+                )
                 if not getattr(self, "_logged_k32_native", False):
                     import logging
 
