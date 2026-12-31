@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-31 Kimi-K3.2-Flash Eagle3 W8A8 草稿与 DP8EP8 投机支持](#2026-12-31-kimi-k32-flash-eagle3-w8a8-草稿与-dp8ep8-投机支持)
 
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
 - [2026-12-15 Qwen4 LM Head 小矩阵补齐](#2026-12-15-qwen4-lm-head-小矩阵补齐)
@@ -9114,3 +9115,26 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 - **验证边界**。2026-12-31 在 gfx936、DTK 26.10、TP2 PP2、EP1、W4A8 v2 上运行 `python3 tests/runtime/kimi_k32_routing.py -v K32RoutingTests.test_moba_e5m2 K32RoutingTests.test_paged_moba K32RoutingTests.test_moba_topk_causal_order`。乱序页表下 8,223、128,000、512,000、1,000,000 个位置的分页输出与先将同一 E5M2 池解成 BF16 的结果逐元素相同。该检查只验证解码与访问逻辑。
 - **模型对照**。关闭测速模式，用相同图片、跨块文本和 KVV 原评分器比对两种精度。两边颜色均答对 2 题，长文本找回均答对 3 题，OCRBench 均为 8/8，MMMU Pro 十选一均为 2/2。E5M2 首轮有一题触及测试端的 600 秒时限，两题均在移除该时限后重跑。输出文本和长度有差异。未做全量精度、百万长度真实语义、共享前缀、EAGLE3 或图捕获验证。
 - **性能边界**。独立 Prefill 按公共负载的 65 个非零前缀规格，在 8 卡和 16 卡分别跑两种精度。每实例固定 1,550,592 个槽位，260 点均有效。128K 至 1M 各点吞吐比的几何平均变化分别为 −5.45% 和 −4.71%。E5M2 使 MoBA K/V 存储减半，默认策略仍使用模型原精度。
+
+## 2026-12-31 Kimi-K3.2-Flash Eagle3 W8A8 草稿与 DP8EP8 投机支持
+
+在 Kimi-K3.2-Flash 的 DP8EP8 投机路径上补齐 Eagle3 W8A8 草稿模型与本地原生 MQA 共享 KV 加载。本次仅做本地提交，未推送。
+
+### 提交范围
+
+- 插件运行时 commit `fac4b2194e2a9b0388ca673fd0e29f0933fb59c0`：注册 `Eagle3KimiK32FlashForCausalLM` 并新增 `hcu_sglang/models/kimi_k32_flash/eagle3_kimi_k32_flash.py`；在 `hcu_sglang/layers/quantization/w8a8_aiter.py` 接入 `CompressedTensorsW8A8Int8MoE` MoE scheme；草稿配置与模型补齐 aux hidden state 及 `get_embed_and_head`/`set_embed_and_head`；加载原生 `lightop.kimi_k32.mqa_shared_kv`（`MQA_W15=1` 时回退 `v10_mod`）；`eagle_sampling.py` 兼容 `all_greedy`；`speculative_vp` 透传 kwargs；同步所有权测试及 `tests/contracts/runtime_owned_sources.json` 两处 `target_sha256` pin。另含默认关闭的 `W30_STEP_PROFILE=1` 调试开关。
+- 配套 `lightop` 仓 `release/lightop` commit `cf918686e4fe48f1aeeb4283e0d520719ee4323f`，打包 `libmqa_shared_kv.so`。
+- 基点包含 `25a124b` 的 Kimi-K3 OCR `around_kimi_k3_gpu_preprocess` 修复，解决 `idx=658` HTTP 400。
+
+### 实际验证
+
+- KIMI_811 CPU：`python3 -m unittest tests/test_kimi_k32_flash.py tests/test_owned_model_registry.py tests/test_runtime_owned_sources.py tests/test_around_hook_pairs.py` 共 43 项通过；`python3 ci/l0_gate.py` 通过（1421 个 Python 文件，0 错误）；`git diff --check` 无输出。
+- `f14r1n07` 容器 `sglang_k32_w28`（gfx936，Slurm 节点独占）：以无 `/tmp` overlay 的方式安装到 site-packages，`libmqa_w15.so` 与 `libmqa_shared_kv.so` 均存在且可加载，site-packages 文件 sha256 与 git blob 一致，`hooks.py` 与 `25a124b` 一致，`W30_STEP_PROFILE` 关闭。冒烟加载目标 `k32-flash-w4a8-v2` 与草稿 `k32-flash-draft-w8a8` 成功，确定性 `accuracy_sanity` 5/5 通过。
+- `test-bench/benchmark_toolkit` decode（`spec_n=3`、`SGLANG_SIMULATE_ACC_LEN=4.0`、fake PD `--disaggregation-mode decode --disaggregation-transfer-backend fake`）：21/21 用例 `valid: true`、0 失败；`128k, C=64` 总吞吐 `4278.37` tok/s（`534.80 tok/s/GPU`，有效 TPOT `14.96 ms/tok`）。该测试需 site-packages 中 `sglang/srt/disaggregation/decode.py` 的 `_bootstrap_addr` 三行回退（`req.bootstrap_host or FAKE_BOOTSTRAP_HOST`），未提交到插件仓库。
+- 真实投机 `kvv-k3` 精度（`T=1.0`、`top_p=0.95`、`reasoning_effort_value=100`，未开模拟接受）：OCRBench `0.8680`（`868/1000`，0 错误，目标 `0.868` 通过；`idx=658` 成功且结果一致；此前非投机 `0.8660` 且 1 错误）；MMMU_pro `0.8422`（`1457/1730`，0 错误，目标 `0.830` 通过；此前非投机 `0.8301`）。真实贪心 `spec_accept_length` 探针约 `2.89–2.98`。
+
+### 已知限制与未验证项
+
+- 自定义 MQA `q_len=4` verify hook（`e2e_hooks.py` 的 `verify_shared_kv_fwd`/`DRAFT_EXTEND` 路径）在真实（非强制）接受、每 DP 批次 `bs > 1` 时出现跨 prompt 状态污染，尽管独立 kernel 单测通过。因此真实投机精度在批量条目上关闭 MQA hook（环境变量）并使用宿主 Triton verify（`1,687` 条 MMMU 与完整 OCRBench），剩余 43 条 MMMU 长上下文条目才在 MQA verify 且严格限制 `B_dp=1`（每 DP `1`，`--max-running-requests 8`）下运行。MQA 批量真实投机 verify 路径尚未达到生产验证。
+- `test-bench` fake-PD 模式只预留 `N-1` 个 KV 槽，不含真实或随机 prompt KV 内容，并使用合成 handoff token；本构建不支持 `uniform_random` MoE 路由，因此使用真实 router；客户端 `valid` 表示窗口与协议有效性。
+- 本记录不据此为 MQA 批量真实投机路径作精度或性能结论。
