@@ -52,7 +52,7 @@ def native_kda(q, k, v, g, beta, a_log, dt_bias, states, indices, offsets, *,
                 cu_cpu = offsets_cpu
     flash_kda.fwd(
         q.contiguous(), k.contiguous(), v.contiguous(), g.to(q.dtype).contiguous(),
-        beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.float().contiguous(),
+        beta.to(q.dtype).contiguous(), 64**-0.5, out, a_log.reshape(-1).float().contiguous(),
         dt_bias.reshape(-1, 64).float().contiguous(), -5.0, states, states,
         cu_seqlens=cu, cu_seqlens_cpu=cu_cpu,
         state_indices=indices.reshape(-1).int().contiguous(),
