@@ -27,6 +27,44 @@ def args_for(lengths, device, state_dtype=torch.float32, h=8):
 
 
 class K32NativeTest(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip, "HIP")
+    def test_pipeline_decode_convolution(self):
+        from hcu_sglang.layers.attention.linear import kda_backend
+
+        heads = 32
+        dim = heads * (64 + 64 + 128)
+        slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+        state = torch.randn(4, 3, dim, device="cuda", dtype=torch.bfloat16)
+        weight = torch.randn(dim, 4, device="cuda")
+        x = torch.randn(2, dim, device="cuda", dtype=torch.bfloat16)
+        before = state.clone()
+        window = torch.cat((before[slots], x[:, None, :]), dim=1)
+        expected = torch.nn.functional.silu((window.float() * weight.T).sum(dim=1))
+        cache = SimpleNamespace(conv=[state], temporal=None)
+        layer = SimpleNamespace(
+            layer_id=0, conv_weights=weight, bias=None, use_hcu_conv1d_update=False,
+            q_dim=heads * 64, k_dim=heads * 64, v_dim=heads * 128,
+            head_q_dim=64, head_k_dim=64, head_v_dim=128, A_log=None, dt_bias=None,
+        )
+        backend = SimpleNamespace(
+            state_layer_cache=lambda _: cache,
+            forward_metadata=SimpleNamespace(query_start_loc=None, mamba_cache_indices=slots),
+            hcu_kernel=SimpleNamespace(decode=lambda **kw: torch.cat(
+                [kw[key].reshape(2, -1) for key in ("q", "k", "v")], dim=-1
+            )),
+            _track_mamba_state_decode=lambda *args: None,
+        )
+        with patch.object(kda_backend, "_hcu_causal_conv1d_update") as vendor:
+            actual = kda_backend._KdaMethods._hcu_forward_decode(
+                backend, layer, None, x, None, None
+            )
+            vendor.assert_not_called()
+            kda_backend._run_causal_conv1d_update(x, state.transpose(1, 2), weight)
+            vendor.assert_called_once()
+        before[slots] = window[:, 1:]
+        torch.testing.assert_close(state, before, rtol=0, atol=0)
+        torch.testing.assert_close(actual.float(), expected, rtol=0.01, atol=0.001)
+
     def test_fallback(self):
         kernel = kda_hcu.HcuKDAKernel()
         args = args_for([17, 65], "cpu")

@@ -94,11 +94,12 @@ def _run_causal_conv1d_update(
     *,
     activation="silu",
     conv_state_indices=None,
+    use_hcu=True,
     **kwargs,
 ):
     """HCU uses the operator-library single-step causal conv; other platforms
     keep the sglang triton implementation (or its NPU/CPU overrides)."""
-    if _hcu_causal_conv1d_update is not None and not kwargs:
+    if use_hcu and _hcu_causal_conv1d_update is not None and not kwargs:
         return _hcu_causal_conv1d_update(
             x,
             conv_state,
@@ -1079,13 +1080,14 @@ class _KdaMethods:
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
-        qkv = causal_conv1d_update(
+        qkv = _run_causal_conv1d_update(
             mixed_qkv,
             conv_states.transpose(-1, -2),
             layer.conv_weights,
             layer.bias,
             activation="silu",
             conv_state_indices=cache_indices,
+            use_hcu=getattr(layer, "use_hcu_conv1d_update", True),
         )
         q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
         q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d

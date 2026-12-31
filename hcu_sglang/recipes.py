@@ -114,6 +114,15 @@ _BUILTIN_RECIPES = {
                     "has_draft_path": True,
                 },
                 {
+                    "k32_benchmark": [None, ""],
+                    "tp_size": "2",
+                    "pp_size": "2",
+                    "ep_size": "1",
+                    "attn_dp_size": "1",
+                    "speculative_algorithm": None,
+                    "has_draft_path": False,
+                },
+                {
                     "k32_benchmark": "prefill",
                     "match_any": [
                         {"tp_size": ["4", "8"], "ep_size": ["1", "2"], "pp_size": "1",

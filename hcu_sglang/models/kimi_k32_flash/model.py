@@ -18,42 +18,17 @@ from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
 
 from hcu_sglang.layers.quantization.aiter_act_quant import k32_prefill
 
-from . import AUX_LAYERS, validate_spec
+from . import AUX_LAYERS
 from .kda import KimiK32DeltaAttention
 from .layout import kda_reduce_parts
 from .moba import KimiK32MoBA
 from .paged_moba import page_scope
-from .serving import benchmark_mode, benchmark_seed, fast_prefill
+from .serving import align_vision_rope, benchmark_mode, benchmark_seed, fast_prefill, validate_runtime
 from .weights import load_checkpoint
 
 
 def _validate_runtime():
-    parallel = get_parallel()
-    if any(size != 1 for size in (
-        parallel.attn_cp_size, parallel.attn_dcp_size, parallel.moe_dp_size,
-    )):
-        raise ValueError("K3.2 requires a common token layout for attention and MoE")
-    if parallel.attn_dp_size > 1:
-        if (parallel.attn_dp_size != 2 or parallel.tp_size not in (4, 8)
-                or parallel.pp_size != 1 or not parallel.enable_dp_lm_head):
-            raise ValueError("K3.2 DP prefill requires two attention groups and a DP language head")
-        if os.getenv("HCU_K32_PIPELINE_KDA") == "1":
-            raise ValueError("K3.2 attention DP requires whole KDA reductions")
-    if parallel.pp_size > 1 or parallel.moe_ep_size > 1 or parallel.attn_dp_size > 1:
-        if not fast_prefill() or os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
-            raise ValueError("K3.2 PP, DP and EP require AITER fast benchmark prefill")
-        if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4, 8)
-                                    or parallel.moe_ep_size != 1):
-            raise ValueError("K3.2 pipeline prefill requires PP2 with TP2, TP4 or TP8 and EP1")
-        if parallel.moe_ep_size not in (1, 2) or parallel.tp_size not in (2, 4, 8):
-            raise ValueError("K3.2 supports up to two expert groups")
-    if get_memory().enable_unified_memory:
-        raise ValueError("K3.2 eager MoBA requires a non-unified KV pool")
-    if benchmark_mode() == "prefill":
-        if get_spec().speculative_algorithm:
-            raise ValueError("Prefill benchmarks must run without speculative decoding")
-    else:
-        validate_spec(get_spec())
+    validate_runtime(get_parallel(), get_memory(), get_spec())
 
 
 def _mix(x, blocks, score_norm, proj, eps, output_norm=None):
@@ -400,6 +375,7 @@ class KimiK32FlashForConditionalGeneration(KimiK3ForConditionalGeneration):
         self._skip_vision = config.language_only or config.language_model_only
         if not self._skip_vision:
             self.vision_tower = KimiK3VisionTower(config.vision_config)
+            align_vision_rope(self.vision_tower)
             self.mm_projector = KimiK3MultiModalProjector(config.vision_config)
         else:
             self.vision_tower = self.mm_projector = None

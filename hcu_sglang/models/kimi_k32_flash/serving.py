@@ -1,6 +1,6 @@
 import os
 
-from . import MODEL_TYPE
+from . import MODEL_TYPE, validate_spec
 
 
 def _is_flash(server):
@@ -61,6 +61,49 @@ def benchmark_seed(seed, *, split=False):
 
 def fast_prefill():
     return benchmark_mode() == "prefill"
+
+
+def validate_runtime(parallel, memory, spec):
+    mode = benchmark_mode()
+    serving_pp = (
+        not mode and parallel.pp_size == parallel.tp_size == 2
+        and parallel.moe_ep_size == parallel.attn_dp_size == 1
+        and not spec.speculative_algorithm and not spec.speculative_draft_model_path
+    )
+    if any(size != 1 for size in (
+        parallel.attn_cp_size, parallel.attn_dcp_size, parallel.moe_dp_size,
+    )):
+        raise ValueError("K3.2 requires a common token layout for attention and MoE")
+    if parallel.attn_dp_size > 1:
+        if (parallel.attn_dp_size != 2 or parallel.tp_size not in (4, 8)
+                or parallel.pp_size != 1 or not parallel.enable_dp_lm_head):
+            raise ValueError("K3.2 DP prefill requires two attention groups and a DP language head")
+        if os.getenv("HCU_K32_PIPELINE_KDA") == "1":
+            raise ValueError("K3.2 attention DP requires whole KDA reductions")
+    if parallel.pp_size > 1 or parallel.moe_ep_size > 1 or parallel.attn_dp_size > 1:
+        if os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
+            raise ValueError("K3.2 PP, DP and EP require the AITER MoE backend")
+        if mode != "prefill" and not serving_pp:
+            raise ValueError("K3.2 pipeline serving requires TP2 PP2 EP1 without a draft model")
+        if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4, 8)
+                                    or parallel.moe_ep_size != 1):
+            raise ValueError("K3.2 pipeline prefill requires PP2 with TP2, TP4 or TP8 and EP1")
+        if parallel.moe_ep_size not in (1, 2) or parallel.tp_size not in (2, 4, 8):
+            raise ValueError("K3.2 supports up to two expert groups")
+    if memory.enable_unified_memory:
+        raise ValueError("K3.2 eager MoBA requires a non-unified KV pool")
+    if mode == "prefill":
+        if spec.speculative_algorithm:
+            raise ValueError("Prefill benchmarks must run without speculative decoding")
+    elif not serving_pp:
+        validate_spec(spec)
+
+
+def align_vision_rope(tower):
+    rope = tower.encoder.rope_2d
+    height, width = tower.merge_kernel_size
+    rope.max_height = (rope.max_height + height - 1) // height * height
+    rope.max_width = (rope.max_width + width - 1) // width * width
 
 
 def benchmark_prefix(mode, request, headers):

@@ -82,6 +82,7 @@ class KimiK32DeltaAttention(nn.Module):
             conv_weights=self.qkv_conv1d.weight.view(-1, cfg["short_conv_kernel_size"]),
             A_log=self.A_log, dt_bias=self.dt_bias, lower_bound=cfg.get("gate_lower_bound"),
         )
+        self.attn.use_hcu_conv1d_update = get_parallel().pp_size == 1
         self.o_norm = FusedRMSNormGated(v, activation="sigmoid", dtype=torch.float32)
         self.o_proj = RowParallelLinear(
             heads * v, hidden, bias=False, quant_config=quant_config,

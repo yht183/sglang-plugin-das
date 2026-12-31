@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest.mock import patch
 from collections import Counter
@@ -11,7 +12,8 @@ from hcu_sglang.models.kimi_k32_flash.prepare_draft import (
     check_weight_bytes, draft_config, plan_weights,
 )
 from hcu_sglang.models.kimi_k32_flash.serving import (
-    around_admit, benchmark_prefix, benchmark_seed, benchmark_span, set_effort,
+    align_vision_rope, around_admit, benchmark_prefix, benchmark_seed,
+    benchmark_span, set_effort, validate_runtime,
 )
 from hcu_sglang.models.kimi_k32_flash.weights import destination, expected_count, stage_owns
 
@@ -40,6 +42,67 @@ def checkpoint():
         dtype="bfloat16", text_config=text,
         quantization_config=dict(quant_method="slimquant_w4a8", activation_scheme="dynamic"),
     )
+
+
+class PipelineServingTests(unittest.TestCase):
+    def test_real_pipeline_recipe(self):
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        base = "--quantization slimquant_w4a8_marlin --linear-attn-prefill-backend triton"
+        for mode, flags, expected in (
+            (None, "--tp 2 --pp 2", True),
+            ("", "--tp-size 2 --pp-size 2 --ep-size 1", True),
+            ("decode", "--tp 2 --pp 2", False),
+            ("", "--tp 2 --pp 2 --speculative-algorithm EAGLE3", False),
+            ("", "--tp 2 --pp 2 --speculative-draft-model-path draft", False),
+            ("", "--tp 4 --pp 2", False),
+            ("", "--tp 2 --pp 2 --ep 2", False),
+            ("", "--tp 2 --pp 2 --attn-dp-size 2", False),
+        ):
+            with self.subTest(flags=flags, mode=mode), patch.dict(os.environ):
+                if mode is None:
+                    os.environ.pop("HCU_K32_BENCHMARK", None)
+                else:
+                    os.environ["HCU_K32_BENCHMARK"] = mode
+                args = recipes.parse_launch_args((base + " " + flags).split())
+                facts = recipes.describe_checkpoint(checkpoint(), args)
+                self.assertEqual(recipes._match_rule(recipe["match"], facts, args), expected)
+
+    def test_pipeline_does_not_relax_other_runtime_checks(self):
+        parallel = dict(tp_size=2, pp_size=2, attn_dp_size=1, moe_ep_size=1,
+                        attn_cp_size=1, attn_dcp_size=1, moe_dp_size=1)
+        no_draft = spec(speculative_algorithm=None, speculative_draft_model_path=None)
+
+        def validate(options=no_draft, unified=False, **changes):
+            validate_runtime(SimpleNamespace(**(parallel | changes)),
+                             SimpleNamespace(enable_unified_memory=unified), options)
+
+        with patch.dict("os.environ", SGLANG_W4A8_TPMOE_BACKEND="aiter", HCU_K32_BENCHMARK=""):
+            validate()
+            validate(spec(), tp_size=8, pp_size=1)
+            for kwargs in (
+                dict(pp_size=1), dict(tp_size=4), dict(moe_ep_size=2),
+                dict(attn_dp_size=2), dict(attn_cp_size=2), dict(attn_dcp_size=2),
+                dict(moe_dp_size=2), dict(unified=True), dict(options=spec()),
+                dict(options=spec(speculative_algorithm=None)),
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                    validate(**kwargs)
+            with patch.dict("os.environ", HCU_K32_BENCHMARK="prefill"):
+                validate(tp_size=4)
+                with self.assertRaises(ValueError):
+                    validate(spec())
+            with patch.dict("os.environ", HCU_K32_BENCHMARK="decode"), self.assertRaises(ValueError):
+                validate()
+            with patch.dict("os.environ", SGLANG_W4A8_TPMOE_BACKEND=""), self.assertRaises(ValueError):
+                validate()
+
+    def test_vision_rope_covers_merge_padding(self):
+        for merge, expected in (((3, 3), (513, 513)), ((2, 3), (512, 513)), ((2, 2), (512, 512))):
+            rope = SimpleNamespace(max_height=512, max_width=512)
+            tower = SimpleNamespace(encoder=SimpleNamespace(rope_2d=rope), merge_kernel_size=merge)
+            for _ in range(2):
+                align_vision_rope(tower)
+                self.assertEqual((rope.max_height, rope.max_width), expected)
 
 
 class KdaPrefillPartsTest(unittest.TestCase):
