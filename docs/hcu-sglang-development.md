@@ -4,6 +4,7 @@
 
 ## 时间索引
 
+- [2026-12-31 Kimi K3.2 Flash 流水线与 DP8EP8 入口兼容](#2026-12-31-kimi-k32-flash-流水线与-dp8ep8-入口兼容)
 - [2026-12-31 Kimi-K3.2-Flash Eagle3 W8A8 草稿与 DP8EP8 投机支持](#2026-12-31-kimi-k32-flash-eagle3-w8a8-草稿与-dp8ep8-投机支持)
 
 - [2026-12-22 Qwen4 LM Head TP4 分片](#2026-12-22-qwen4-lm-head-tp4-分片)
@@ -9138,3 +9139,11 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 - 自定义 MQA `q_len=4` verify hook（`e2e_hooks.py` 的 `verify_shared_kv_fwd`/`DRAFT_EXTEND` 路径）在真实（非强制）接受、每 DP 批次 `bs > 1` 时出现跨 prompt 状态污染，尽管独立 kernel 单测通过。因此真实投机精度在批量条目上关闭 MQA hook（环境变量）并使用宿主 Triton verify（`1,687` 条 MMMU 与完整 OCRBench），剩余 43 条 MMMU 长上下文条目才在 MQA verify 且严格限制 `B_dp=1`（每 DP `1`，`--max-running-requests 8`）下运行。MQA 批量真实投机 verify 路径尚未达到生产验证。
 - `test-bench` fake-PD 模式只预留 `N-1` 个 KV 槽，不含真实或随机 prompt KV 内容，并使用合成 handoff token；本构建不支持 `uniform_random` MoE 路由，因此使用真实 router；客户端 `valid` 表示窗口与协议有效性。
 - 本记录不据此为 MQA 批量真实投机路径作精度或性能结论。
+
+## 2026-12-31 Kimi K3.2 Flash 流水线与 DP8EP8 入口兼容
+
+在 plugin `9d8af2b`、adapter `efc73e4f` 上检查 K3.2 Flash W4A8 v2。原入口的模型构造遍历 45 层，TP2 PP2 探针返回的层范围是 0–45，测速入口没有注册前缀解析、准入和后缀准备。保留 DP8EP8 和 Eagle3 的模型实现，将 `ff433054` 的分层前向放入 `pipeline.py`，对应的配置和请求处理由 `pipeline_config.py` 接入。沿用公共模型注册表。在原有 Prefill 测速模式或 PP2 服务启动时选择该入口。普通单流水级 Decode 仍走原模型。配置钩子按当前注册表中的解析函数去重，支持清空注册表后重建。
+
+复核时使用 DTK 26.10、gfx936、SGLang 1.0.1.dev0、原生 K64V128 FlashKDA 和 AITER。TP2 PP2 EP1 按 23+22 层划分。真实服务不传测速模式和草稿，两个图文请求与三个跨块回忆请求均精确匹配。测速服务使用 2,097,152 个 BF16 KV 槽位，分块 16,384，按 benchmark_toolkit 的 Prefill 清单测试 4、6、17、28、35、42、54、60、69、74 项。8 卡与 16 卡各 10 项均通过客户端校验，每组 2,128 个请求。精度实例和起初的三份测速实例先使用恢复入口的版本，随后加固了注册表去重和入口声明。第四份测速实例采用加固版本。两版使用相同的流水线模型与算子。
+
+运行 `python3 -m unittest discover -s tests -p 'test_kimi_k32*.py'` 和 `python3 -m unittest tests.test_owned_model_registry tests.test_runtime_owned_sources tests.test_around_hook_pairs`，52 项通过。全仓本地环境仍有缺依赖和两个既有量化测试失败，未新增失败。DP8EP8 与 Eagle3 仅检查了配方和主、草稿类分派，没有复测完整 Decode 服务、投机接受率或多模态数据集。

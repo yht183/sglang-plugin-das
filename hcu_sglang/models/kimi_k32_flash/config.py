@@ -181,15 +181,23 @@ def _around_parse(original, self, model, trust_remote_code, revision=None, **kwa
     return config
 
 
-_HOOKS_REGISTERED = False
-
-
 def register_hooks():
-    global _HOOKS_REGISTERED
-    if _HOOKS_REGISTERED:
-        return
-    _HOOKS_REGISTERED = True
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+
+    from . import use_pipeline_model
+
+    pipeline = use_pipeline_model()
+    if pipeline:
+        from . import pipeline_config
+
+    parser = pipeline_config.around_parse if pipeline else _around_parse
+    target = "sglang.srt.hf_transformers.config.HfModelConfigParser.parse"
+    if any(hook is parser for _, hook, _ in HookRegistry._hooks.get(target, ())):
+        return
+    if pipeline:
+        pipeline_config.register_hooks()
+        return
+
     from transformers import AutoConfig
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
@@ -200,11 +208,7 @@ def register_hooks():
         if model_type not in CONFIG_MAPPING:
             AutoConfig.register(model_type, cls)
 
-    HookRegistry.register(
-        "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
-        _around_parse,
-        HookType.AROUND,
-    )
+    HookRegistry.register(target, parser, HookType.AROUND)
     from hcu_sglang.models.kimi_k32_flash import hooks as k32_hooks
 
     k32_hooks.register_hooks()

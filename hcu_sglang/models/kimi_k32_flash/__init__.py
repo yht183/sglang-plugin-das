@@ -27,6 +27,21 @@ def validate_spec(spec):
         )
 
 
+def use_pipeline_model():
+    import os
+    import sys
+
+    from hcu_sglang.recipes import parse_launch_args
+
+    if os.getenv("HCU_K32_BENCHMARK") == "prefill":
+        return True
+    args = parse_launch_args(sys.argv[1:])
+    if "pp_size" in args:
+        return args["pp_size"] == "2"
+    partition = os.getenv("SGLANG_PP_LAYER_PARTITION", "")
+    return len(partition.split(",")) == 2
+
+
 def ensure_registered(registry):
     from .entries import EntryClass
 

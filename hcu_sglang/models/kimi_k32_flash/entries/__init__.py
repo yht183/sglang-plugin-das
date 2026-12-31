@@ -9,6 +9,13 @@ from hcu_sglang.models.kimi_k32_flash.model import (
     KimiK32FlashForConditionalGeneration,
 )
 
+from .. import use_pipeline_model
+
+if use_pipeline_model():
+    from hcu_sglang.models.kimi_k32_flash.pipeline import (
+        KimiK32FlashForConditionalGeneration,
+    )
+
 EntryClass = [
     KimiK32FlashForConditionalGeneration,
     KimiK32FlashForCausalLM,

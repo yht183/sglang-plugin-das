@@ -607,6 +607,7 @@
     "sglang.srt.managers.scheduler_components.dp_attn._resolve_elastic_world_num_dp_ranks",
     "sglang.srt.managers.scheduler_components.dp_attn._update_gather_batch",
     "sglang.srt.managers.scheduler_components.dp_attn.prepare_mlp_sync_batch_raw",
+    "sglang.srt.managers.scheduler_components.prefill_admission.PrefillAdder.add_one_req",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_pd_get_prefill_transferred_ids",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_prep_batch_result",
     "sglang.srt.managers.scheduler_pp_mixin.SchedulerPPMixin._pp_prepare_tensor_dict",

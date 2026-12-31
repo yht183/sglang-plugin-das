@@ -2172,7 +2172,7 @@
     },
     {
       "target": "hcu_sglang/models/kimi_k32_flash/entries/__init__.py",
-      "target_sha256": "918ab24c21a1cb043631063fea7247fa967e29f41bcdf9604b97e5960db512e9",
+      "target_sha256": "718e198a8d48a4d568d8297a67c1c05c2091b9c3e42e4462f54af973a382d462",
       "provenance": "original_plugin_adapter",
       "sources": [
         {

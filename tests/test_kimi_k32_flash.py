@@ -337,7 +337,7 @@ class KimiK32RecipeTests(unittest.TestCase):
                 selected = recipes.select_recipe(tmp, args)
                 self.assertIsNotNone(selected)
                 name, recipe = selected
-                self.assertEqual(name, "kimi-k32-flash-w4a8.yaml")
+                self.assertEqual(name, "kimi-k32-flash-w4a8_decode_dp8ep8.yaml")
                 self.assertEqual(recipe["env"]["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "1")
                 self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_FUSED_ACT_QUANT"], "1")
                 self.assertEqual(recipe["env"]["SGLANG_USE_INT4_W4A8"], "1")
@@ -358,10 +358,48 @@ class KimiK32RecipeTests(unittest.TestCase):
             self.assertEqual(dp_only["dp_size"], "8")
             self.assertEqual(recipes.describe_checkpoint(cfg, dp_only)["attn_dp_size"], "1")
 
+    def test_prefill_and_decode_entry_selection(self):
+        import os
+        from unittest.mock import patch
+
+        from hcu_sglang import recipes
+        from hcu_sglang.models.kimi_k32_flash import use_pipeline_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text(json.dumps(_k32_checkpoint_config()))
+            common = [
+                "--dtype", "bfloat16", "--quantization", "slimquant_w4a8_marlin",
+                "--linear-attn-prefill-backend", "triton",
+            ]
+            for mode, options, use_pp in (
+                ("prefill", ["--tp-size", "2", "--pp-size", "2"], True),
+                ("prefill", ["--tp-size", "8", "--ep-size", "1"], True),
+                ("", ["--tp", "2", "--pp=2"], True),
+                ("", ["--tp-size", "8", "--attn-dp-size", "8", "--ep-size", "8"], False),
+                ("decode", ["--tp", "8", "--pp", "1"], False),
+            ):
+                args = common + options
+                with self.subTest(mode=mode, options=options), patch.dict(
+                    os.environ,
+                    {"HCU_K32_BENCHMARK": mode, "SGLANG_PP_LAYER_PARTITION": ""},
+                ), patch.object(sys, "argv", ["serve", *args]):
+                    self.assertEqual(use_pipeline_model(), use_pp)
+                    name, recipe = recipes.select_recipe(tmp, recipes.parse_launch_args(args))
+                    if use_pp:
+                        self.assertEqual(name, "kimi-k32-flash-w4a8.yaml")
+                        self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
+                    else:
+                        self.assertEqual(name, "kimi-k32-flash-w4a8_decode_dp8ep8.yaml")
+
+        with patch.dict(os.environ, {
+            "HCU_K32_BENCHMARK": "", "SGLANG_PP_LAYER_PARTITION": "23,22",
+        }), patch.object(sys, "argv", ["worker"]):
+            self.assertTrue(use_pipeline_model())
+
     def test_recipe_env_precedence_and_precision_switch(self):
         from hcu_sglang import recipes
 
-        recipe = recipes.load_recipe("kimi-k32-flash-w4a8.yaml")
+        recipe = recipes.load_recipe("kimi-k32-flash-w4a8_decode_dp8ep8.yaml")
         env, sources = recipes.resolve(recipe, {}, inherited={}, configured={})
         self.assertEqual(env["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "1")
         self.assertEqual(sources["HCU_KIMI32_FUSED_RMS_NORM_GATED"], "default")
