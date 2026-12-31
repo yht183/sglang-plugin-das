@@ -84,7 +84,7 @@ def _spans(widths, prefixes, lo, hi):
             prefix = history + left - offset
             n = right - left
             length = prefix + n
-            if history == 0 or prefix < 2048 or length > 262144:
+            if history == 0 or prefix < 2048 or length > 1048576:
                 return None
             columns = (length - 1) // 4
             limit = min(524288 // length, (32 * 1024 ** 2) // (columns * min(n, _tile(columns))))

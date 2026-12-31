@@ -112,23 +112,50 @@ def _attend(q, keys, values, chunk, topk, *, save_anchor=False, reuse=None):
     return output, anchor
 
 
+def _check_pool(keys, values, k):
+    if (keys.shape[1:] != (1, 256) or k.shape[1:] != keys.shape[1:]
+            or keys.shape != values.shape or keys.dtype != values.dtype
+            or keys.dtype not in (k.dtype, torch.float8_e5m2)):
+        raise ValueError("Expected matching native or E5M2 one-head MoBA pools")
+
+
+def _encode(x, dtype):
+    if dtype == x.dtype:
+        return x
+    from hcu_adapter.kernels.mha_e5m2_cache_triton import encode_e5m2
+
+    return encode_e5m2(x)
+
+
+def _history(keys, values, slots, dtype):
+    if keys.dtype == dtype:
+        return keys[slots, 0], values[slots, 0]
+    from hcu_adapter.kernels.mha_e5m2_cache_triton import gather_e5m2_kv
+
+    k, v = gather_e5m2_kv(keys, values, slots, dtype)
+    return k[:, 0], v[:, 0]
+
+
 def _paged_moba(layer, q, k, batch, chunk, topk, history, generator):
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("K3.2 eager MoBA requires CUDA graphs disabled")
     widths, valid = query_layout(batch, q.size(0))
     router = get_kv_layers()
     k_cache, v_cache = router.read(layer.layer_id).kv()
-    if k_cache.dtype != k.dtype or v_cache.dtype != k.dtype or k_cache.shape[1:] != k.shape[1:]:
-        raise ValueError("K3.2 eager MoBA requires a native dtype, one-head MHA KV pool")
+    _check_pool(k_cache, v_cache, k)
+    dtype = k_cache.dtype
     values = _nvfp4_values(k)
     loc = KVWriteLoc.for_batch(batch)
     if batch.forward_mode.is_draft_extend_v2():
         mask = torch.arange(VERIFY_WIDTH, device=q.device) < batch.spec_info.num_accept_tokens[:, None]
         mask = mask.flatten()
         loc = KVWriteLoc(loc.loc[mask], physical=loc.physical)
-        router.layer(layer.layer_id).store(layer, loc, k[mask], values[mask])
+        write_k, write_v = k[mask], values[mask]
     else:
-        router.layer(layer.layer_id).store(layer, loc, k, values)
+        write_k, write_v = k, values
+    router.layer(layer.layer_id).store(
+        layer, loc, _encode(write_k, dtype), _encode(write_v, dtype)
+    )
     table = get_req_to_token_pool().req_to_token
     output = torch.zeros_like(q)
     requests = batch.req_pool_indices.tolist()
@@ -144,11 +171,12 @@ def _paged_moba(layer, q, k, batch, chunk, topk, history, generator):
                 random_keys = torch.randn(
                     (tile.numel(), 256), device=k.device, dtype=k.dtype, generator=generator
                 )
-                k_cache[tile, 0] = random_keys
-                v_cache[tile, 0] = _nvfp4_values(random_keys)
+                for pool, data in ((k_cache, random_keys), (v_cache, _nvfp4_values(random_keys))):
+                    pool.view(torch.uint8)[tile, 0] = _encode(data, dtype).view(torch.uint8)
         span = slice(start, start + rows)
-        keys = torch.cat((k_cache[slots, 0], k[span, 0]))
-        vals = torch.cat((v_cache[slots, 0], values[span, 0]))
+        prev_k, prev_v = _history(k_cache, v_cache, slots, k.dtype)
+        keys = torch.cat((prev_k, k[span, 0]))
+        vals = torch.cat((prev_v, values[span, 0]))
         save = history is not None and not batch.forward_mode.is_decode()
         reuse = None
         if history is not None and not save:
@@ -241,16 +269,21 @@ class KimiK32MoBA(nn.Module):
             raise ValueError("Missing K3.2 prefill prefix lengths")
         router = get_kv_layers()
         k_cache, v_cache = router.read(self.attn.layer_id).kv()
-        if k_cache.shape[1:] != (1, 256) or k_cache.dtype != k.dtype or v_cache.dtype != k.dtype:
-            raise ValueError("Expected native one-head MoBA cache")
+        _check_pool(k_cache, v_cache, k)
+        dtype = k_cache.dtype
         if not self.pool_ready:
             for begin in range(0, k_cache.size(0), 8192):
                 tile = k_cache[begin:begin + 8192]
-                tile.normal_(generator=self.generator)
-                v_cache[begin:begin + 8192].copy_(_nvfp4_values(tile))
+                sample = tile if dtype == k.dtype else torch.empty_like(tile, dtype=k.dtype)
+                sample.normal_(generator=self.generator)
+                if sample is not tile:
+                    tile.copy_(_encode(sample, dtype))
+                v_cache[begin:begin + 8192].copy_(_encode(_nvfp4_values(sample), dtype))
             self.pool_ready = True
-        values = _nvfp4_values(k)
-        router.layer(self.attn.layer_id).store(self.attn, KVWriteLoc.for_batch(batch), k, values)
+        keys_in, vals_in = _encode(k, dtype), _encode(_nvfp4_values(k), dtype)
+        router.layer(self.attn.layer_id).store(
+            self.attn, KVWriteLoc.for_batch(batch), keys_in, vals_in
+        )
         total = x.size(0)
         group = get_parallel().attn_tp_group
         lo, hi, stride = query_slice(total, group.rank_in_group, group.world_size)
@@ -269,6 +302,7 @@ class KimiK32MoBA(nn.Module):
             if requests is None:
                 requests = batch.req_pool_indices.tolist()
             contexts = []
+            k, values = keys_in.to(k.dtype), vals_in.to(k.dtype)
             start = 0
             for req, width, prefix in zip(requests, widths, prefixes):
                 end = start + width
@@ -277,8 +311,9 @@ class KimiK32MoBA(nn.Module):
                     keys, vals = k[start:right, 0], values[start:right, 0]
                     if prefix:
                         slots = table[int(req), :prefix].long()
-                        keys = torch.cat((k_cache[slots, 0], keys))
-                        vals = torch.cat((v_cache[slots, 0], vals))
+                        prev_k, prev_v = _history(k_cache, v_cache, slots, k.dtype)
+                        keys = torch.cat((prev_k, keys))
+                        vals = torch.cat((prev_v, vals))
                     contexts.append(_prefill_attention(q[left - lo:right - lo], keys, vals))
                 start = end
             context = contexts[0] if len(contexts) == 1 else torch.cat(contexts)

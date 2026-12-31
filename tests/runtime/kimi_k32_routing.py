@@ -19,7 +19,8 @@ class K32RoutingTests(unittest.TestCase):
         from hcu_sglang.models.kimi_k32_flash.paged_moba import _pool, _spans, paged_context
 
         self.assertIsNone(_spans([80], [2047], 0, 80))
-        self.assertIsNone(_spans([80], [262112], 0, 80))
+        self.assertIsNone(_spans([80], [1048512], 0, 80))
+        self.assertTrue(_spans([4096], [995904], 0, 4096))
         self.assertIsNone(_spans([8000], [0], 4000, 8000))
         for batch, width, length, skip in ((6, 80, 8000, 0), (4, 320, 32000, 0),
                                             (1, 1280, 128000, 0), (3, 83, 8211, 21)):
@@ -42,6 +43,39 @@ class K32RoutingTests(unittest.TestCase):
                 selected = slots[i, :length - width + right - i * width]
                 parts.append(_prefill_attention(q[left - skip:right - skip], keys[selected, 0], values[selected, 0]))
             torch.testing.assert_close(actual, torch.cat(parts), rtol=0, atol=0)
+
+    def test_moba_e5m2(self):
+        from hcu_sglang.models.kimi_k32_flash.moba import (
+            _check_pool, _encode, _history, _nvfp4_values, _routing_values,
+        )
+        from hcu_sglang.models.kimi_k32_flash.paged_moba import paged_context
+
+        dtype = torch.float8_e5m2
+        for batch, length, width in ((2, 8223, 79), (1, 128000, 64),
+                                     (1, 512000, 17), (1, 1000000, 16)):
+            keys = torch.randn(batch * length, 1, 256, device="cuda", dtype=torch.bfloat16)
+            values = torch.empty_like(keys)
+            for start in range(0, keys.size(0), 8192):
+                sl = slice(start, start + 8192)
+                values[sl] = _nvfp4_values(keys[sl])
+            k, v = _encode(keys, dtype), _encode(values, dtype)
+            _check_pool(k, v, keys)
+            with self.assertRaises(ValueError):
+                _check_pool(k, values, keys)
+            table = torch.randperm(batch * length, dtype=torch.int32, device="cuda").view(batch, length)
+            requests = torch.arange(batch - 1, -1, -1, device="cuda")
+            slots = table[0, ::3]
+            restored = _history(k, v, slots, keys.dtype)
+            for actual, pool in zip(restored, (k, v)):
+                torch.testing.assert_close(actual, pool.to(keys.dtype)[slots, 0], rtol=0, atol=0)
+            q = torch.randn(batch * width, 32, 256, device="cuda", dtype=keys.dtype)
+            args = (table, requests, [width] * batch, [length - width] * batch,
+                    0, batch * width, _routing_values)
+            result = paged_context(q, k, v, *args)
+            expected = paged_context(q, k.to(keys.dtype), v.to(keys.dtype), *args)
+            self.assertIsNotNone(result)
+            self.assertTrue(result.isfinite().all())
+            torch.testing.assert_close(result, expected, atol=0, rtol=0)
 
     def test_moba_topk_causal_order(self):
         from hcu_sglang.models.kimi_k32_flash.paged_moba import _tile

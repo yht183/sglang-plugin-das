@@ -170,6 +170,8 @@ def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.con
         if Slots is not None:
             tokens = tl.load(Slots + row // W * N + tokens, valid, 0).to(tl.int64)
         v = tl.load(Values + tokens[:, None] * D + d[None, :], valid[:, None], 0)
+        if v.dtype == tl.uint8:
+            v = v.to(tl.float8e5, bitcast=True).to(tl.float32).to(q.dtype)
         logits = tl.dot(q, tl.trans(v)) * (1.4426950408889634 / 16.0)
         logits = tl.where(valid[None, :], logits, -float("inf"))
         new_peak = tl.maximum(peak, tl.max(logits, 1))
@@ -182,6 +184,10 @@ def _attend_kernel(Q, Values, Blocks, Output, prefix, H: tl.constexpr, D: tl.con
 
 
 def attend(q, values, blocks, prefix, *, slots=None):
+    if values.dtype == torch.float8_e5m2:
+        values = values.view(torch.uint8)
+    elif values.dtype != q.dtype:
+        raise ValueError("Expected native or E5M2 attention values")
     output = torch.empty_like(q)
     length = slots.size(1) if slots is not None else 0
     width = length - prefix if slots is not None else 1
