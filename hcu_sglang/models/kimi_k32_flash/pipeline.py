@@ -14,7 +14,7 @@ from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead, VocabParallelEmbedding
 from sglang.srt.models.kimi_k3 import KimiK3ForConditionalGeneration, KimiK3LinearForCausalLM, KimiK3MoE
 from sglang.srt.models.kimi_k3_vl import KimiK3MultiModalProjector, KimiK3VisionTower
-from sglang.srt.runtime_context import get_memory, get_parallel, get_spec
+from sglang.srt.runtime_context import get_disagg, get_memory, get_parallel, get_spec
 
 from hcu_sglang.layers.quantization.aiter_act_quant import k32_prefill
 
@@ -28,7 +28,10 @@ from .weights import load_checkpoint
 
 
 def _validate_runtime():
-    validate_runtime(get_parallel(), get_memory(), get_spec())
+    validate_runtime(
+        get_parallel(), get_memory(), get_spec(),
+        disaggregation_mode=get_disagg().disaggregation_mode,
+    )
 
 
 def _mix(x, blocks, score_norm, proj, eps, output_norm=None):
@@ -249,7 +252,9 @@ class TextBody(nn.Module):
                 config.vocab_size, h, use_attn_tp_group=get_parallel().attn_dp_size > 1,
             )
         else:
-            self.embed_tokens = nn.Identity()
+            from sglang.srt.layers.utils.common import PPMissingLayer
+
+            self.embed_tokens = PPMissingLayer()
         self.layers = nn.ModuleList(
             DecoderLayer(config, i, quant_config) if self.start_layer <= i < self.end_layer else nn.Identity()
             for i in range(config.num_hidden_layers)
@@ -311,7 +316,9 @@ class TextBody(nn.Module):
                         *shape, x.size(0), fast_prefill(),
                     )
                     self.seen_prefills.add(shape)
-        aux = []
+        aux = [pp_proxy_tensors[f"eagle3_{i}"] for i in self.capture if i < self.start_layer]
+        if self.capture and pp_proxy_tensors is not None:
+            forward_batch.mm_input_embeds = pp_proxy_tensors.tensors.get("eagle3_mm")
         with page_scope(), k32_prefill(get_parallel().attn_dp_size > 1 or forward_batch.forward_mode.is_extend_without_speculative()):
             for index in range(self.start_layer, self.end_layer):
                 x = self.layers[index](x, blocks, forward_batch)
@@ -322,10 +329,17 @@ class TextBody(nn.Module):
 
             tensors = {"hidden_states": x}
             tensors.update({f"attn_res_{i}": block for i, block in enumerate(blocks)})
+            if self.capture:
+                ids = [i for i in self.capture if i < self.end_layer]
+                tensors.update({f"eagle3_{i}": h for i, h in zip(ids, aux, strict=True)})
+                if forward_batch.mm_input_embeds is not None:
+                    tensors["eagle3_mm"] = forward_batch.mm_input_embeds
             return PPProxyTensors(tensors)
         x = _mix(x, blocks, self.output_attn_res_norm, self.output_attn_res_proj, self.eps)
         if not self.capture:
             return self.norm(x)
+        if len(aux) != len(self.capture):
+            raise ValueError("Missing K3.2 Eagle3 auxiliary layer output")
         aux[-1] = x
         return self.norm(x), aux
 
@@ -382,7 +396,7 @@ class KimiK32FlashForConditionalGeneration(KimiK3ForConditionalGeneration):
 
     def set_eagle3_layers_to_capture(self, layer_ids=None):
         layers = AUX_LAYERS if layer_ids is None else tuple(layer_ids)
-        if layers != AUX_LAYERS or layers[-1] != self.language_model.end_layer - 1:
+        if layers != AUX_LAYERS or layers[-1] != self.language_model.config.num_hidden_layers - 1:
             raise ValueError(f"K3.2 Eagle3 requires layer outputs {AUX_LAYERS}")
         self.language_model.model.capture = layers
         self.language_model.capture_aux_hidden_states = True

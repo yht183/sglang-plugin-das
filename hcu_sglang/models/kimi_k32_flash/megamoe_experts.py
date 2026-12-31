@@ -262,10 +262,11 @@ class KimiMegaMoEExperts(torch.nn.Module):
         if slot is None:
             k13 = self.hidden_size // 2
             i2 = self.intermediate_size // 2
+            device = self.w13_weight.device if self.ep_size == 4 else "cpu"
             slot = {
-                "w13": torch.empty((2 * self.intermediate_size, k13), dtype=torch.uint8),
+                "w13": torch.empty((2 * self.intermediate_size, k13), dtype=torch.uint8, device=device),
                 "sw13": torch.empty((2 * self.intermediate_size,), dtype=torch.float32),
-                "w2": torch.empty((self.hidden_size, i2), dtype=torch.uint8),
+                "w2": torch.empty((self.hidden_size, i2), dtype=torch.uint8, device=device),
                 "sw2": torch.empty((self.hidden_size,), dtype=torch.float32),
             }
             self._staging[local] = slot

@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 from torch import nn
 
@@ -340,3 +342,16 @@ class KimiK32MoBA(nn.Module):
     def _project(self, x, context):
         normed = self.output_norm(self._rotate(context).view(-1, 256)).view(x.size(0), -1)
         return self.dense(normed * self.output_gate_proj(x).sigmoid())[0]
+
+
+class KimiK32DecodeMoBA(KimiK32MoBA):
+    def __init__(self, config, layer_id, quant_config, prefix):
+        if os.getenv("SGLANG_HCU_SHARED_KV", "0") == "1":
+            raise ValueError("K3.2 disaggregated MoBA requires separate K and V caches")
+        super().__init__(config, layer_id, quant_config, prefix)
+
+    def forward(self, positions, hidden_states, forward_batch):
+        mode = getattr(forward_batch, "_original_forward_mode", None) or forward_batch.forward_mode
+        if hidden_states.shape[0] == 0 or mode.is_idle():
+            return hidden_states
+        return super().forward(hidden_states, forward_batch)

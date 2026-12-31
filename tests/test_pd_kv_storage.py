@@ -124,6 +124,9 @@ def make_modules():
         "msgspec.structs": NS(replace=replace),
         "sglang.srt.disaggregation": NS(utils=utils, prefill=prefill),
         "sglang.srt.disaggregation.utils": utils,
+        "sglang.srt.distributed.communication_tags": NS(
+            P2PTag=NS(DISAGG_BOOTSTRAP_PP_SYNC=object())
+        ),
         "sglang.srt.disaggregation.prefill": prefill,
         "sglang.srt.disaggregation.base.conn": NS(StateType=State, KVPoll=Poll),
         "sglang.srt.mem_cache.kv.decl": NS(Region=Region),
@@ -192,6 +195,58 @@ class StorageHooks(unittest.TestCase):
         modules = patch.dict(sys.modules, self.mods)
         modules.start()
         self.addCleanup(modules.stop)
+
+    def test_pp_eagle3_draft_scope_only_on_k32_prefill_tail(self):
+        from hcu_sglang.models.kimi_k32_flash import ARCHITECTURE
+
+        group = NS(cpu_group=object(), world_size=2)
+        layout = NS(tp_size=2, pp_size=2, attn_dp_size=1, moe_ep_size=1, tp_group=group,
+                    pp_group=NS(is_last_rank=True))
+        hf = NS(architectures=[ARCHITECTURE])
+        role = NS(disaggregation_mode="prefill")
+        spec = NS(speculative_algorithm="EAGLE3")
+        sys.modules["sglang.srt.runtime_context"] = NS(
+            get_parallel=lambda: layout, get_disagg=lambda: role, get_spec=lambda: spec,
+            process_model_config=lambda: NS(hf_config=hf),
+        )
+        self.assertTrue(pp_nextn._pd_eagle())
+        self.assertIs(pp_nextn.draft_init(lambda worker: pp_nextn._draft_group.get(), None), group)
+        self.assertIsNone(pp_nextn._draft_group.get())
+        layout.pp_group.is_last_rank = False
+        with self.assertRaises(ValueError):
+            pp_nextn.draft_init(lambda worker: None, None)
+        with patch.object(role, "disaggregation_mode", "decode"):
+            self.assertFalse(pp_nextn._pd_eagle())
+        with patch.object(layout, "tp_size", 4):
+            self.assertFalse(pp_nextn._pd_eagle())
+        hf.architectures = ["Other"]
+        self.assertFalse(pp_nextn._pd_eagle())
+        spec.speculative_algorithm = "EAGLE"
+        self.assertTrue(pp_nextn._pd_eagle())
+
+    def test_pp_bootstrap_always_sends_bootstrap_tag(self):
+        utils = self.mods["sglang.srt.disaggregation.utils"]
+        utils._poll_with_failure_injection_pp = Mock(return_value=[])
+        utils.pp_sync_polls = Mock(return_value=[])
+        tags = self.mods["sglang.srt.distributed.communication_tags"].P2PTag
+        scheduler = NS(pp_group=object(), attn_tp_cpu_group=None, attn_cp_cpu_group=None)
+        queue = NS(scheduler=scheduler, pp_rank=0, pp_size=2, pp_poll_send_window=object(),
+                   kv_manager=NS(request_status={}))
+        self.assertEqual(list(q._pp_bootstrap(queue, [])), [])
+        utils.pp_sync_polls.assert_called_once_with(
+            [], scheduler.pp_group, 0, 2, queue.pp_poll_send_window,
+            tags.DISAGG_BOOTSTRAP_PP_SYNC,
+        )
+
+    def test_prefill_transfer_keeps_native_call_signature(self):
+        scheduler = NS(attn_tp_cpu_group=None, attn_cp_cpu_group=None,
+                       disagg_prefill_transfer_queue={})
+        native = Mock(return_value=[])
+        self.assertEqual(q.prefill_transfers(native, scheduler), [])
+        native.assert_called_once_with(scheduler)
+        native.reset_mock()
+        q.prefill_transfers(native, scheduler, {"rid": True})
+        native.assert_called_once_with(scheduler, {"rid": True})
 
     def test_optional_admission_condition_still_votes(self):
         queue = NS(gloo_group=object())

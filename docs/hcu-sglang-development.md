@@ -9147,3 +9147,33 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 复核时使用 DTK 26.10、gfx936、SGLang 1.0.1.dev0、原生 K64V128 FlashKDA 和 AITER。TP2 PP2 EP1 按 23+22 层划分。真实服务不传测速模式和草稿，两个图文请求与三个跨块回忆请求均精确匹配。测速服务使用 2,097,152 个 BF16 KV 槽位，分块 16,384，按 benchmark_toolkit 的 Prefill 清单测试 4、6、17、28、35、42、54、60、69、74 项。8 卡与 16 卡各 10 项均通过客户端校验，每组 2,128 个请求。精度实例和起初的三份测速实例先使用恢复入口的版本，随后加固了注册表去重和入口声明。第四份测速实例采用加固版本。两版使用相同的流水线模型与算子。
 
 运行 `python3 -m unittest discover -s tests -p 'test_kimi_k32*.py'` 和 `python3 -m unittest tests.test_owned_model_registry tests.test_runtime_owned_sources tests.test_around_hook_pairs`，52 项通过。全仓本地环境仍有缺依赖和两个既有量化测试失败，未新增失败。DP8EP8 与 Eagle3 仅检查了配方和主、草稿类分派，没有复测完整 Decode 服务、投机接受率或多模态数据集。
+
+## Kimi K3.2 Flash 的分离式 PP2 Prefill 与 EAGLE3
+
+2026-12-31 在 SGLang 1.0.1、DTK 26.10、gfx936 上验证了 Prefill 节点。基线为 plugin `0146ecad` 与 adapter `efc73e4f`。常规 PP2 服务和模拟前缀测速继续使用原配置。实际分离式 Prefill 使用 W4A8 v2 主模型与独立的单层 W8A8 草稿，清除 `HCU_K32_BENCHMARK`，使用以下参数。
+
+~~~bash
+--tp-size 2 --pp-size 2 --ep-size 1 --disaggregation-mode prefill \
+--disaggregation-transfer-backend mooncake --page-size 64 \
+--speculative-algorithm EAGLE3 --speculative-draft-model-path "$DRAFT" \
+--speculative-draft-model-quantization compressed-tensors \
+--speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4
+~~~
+
+- 仅为 K3.2 Flash 条件生成模型的 TP2 PP2 EP1 分离式 P 端复用原生 EAGLE 的 PP 约束检查。实际算法保留 EAGLE3。不要启用聚合式 PP 投机开关。显式设置草稿的量化类型，避免参数解析阶段继承主模型的 W4A8。
+- 主模型采用 23+22 分层。PP0 传递第 7 层输出与可选图像嵌入。PP1 按 7、23、44 的顺序组合各层输出，末层取注意力残差重组后、最终归一化前的值。保留 SGLang 的末级草稿执行流程，非首级缺失的主模型 embedding 使用原生占位层。草稿读取自己的单层配置，复用主模型检查点中的 embedding。
+- PP 草稿初始化按末级 TP 组同步。Bootstrap 轮询传入上游通信标签，传输队列没有请求过滤条件时按原生无参接口调用。复核时检查两级主模型均加载、只有末级两个 TP 进程加载草稿和分配草稿 KV、投机步数为 3。
+- 实测两份 TP2 PP2，分块 4,096，BF16 KV 每实例 65,536 槽。通过 P 端首 token 检查 10 次，覆盖算术、图片和最长 32,657 token 的跨块回忆。使用 SGLang 的预热占位接收端，单次限制一个输出 token。该检查不覆盖跨机 KV、KDA 状态移交、D 端续写或投机接受率。
+- 双机 2P1D 试验中，DP8 EP8 所在节点在加载主模型期间失联，未取得双机结果。
+
+### 单机 1P1D 验证
+
+同日将一份 P 留在 gfx936 的 0–3 卡，用 4–7 卡运行 D。P 的并行参数为 `--tp-size 2 --pp-size 2 --ep-size 1`，D 为 `--tp-size 4 --attn-dp-size 4 --ep-size 4 --moe-a2a-backend none`。D 的四个注意力组各持有完整 32 个查询头和一个 KV 头，每卡持有 144 个路由专家。两个角色都使用前述 EAGLE3 参数、BF16 分离 K/V、64 token 每页和 Mooncake。验证时关闭 CUDA Graph、统一内存和 Radix Cache。D 使用 12,288 上下文和 16,384 个槽位，P 使用 40,960 上下文和 65,536 个槽位。两端分别使用 Humming 7f35fe4 和带 `hip_megamoe` 的 1d020317。
+
+| 对齐项 | 验证内容 |
+|---|---|
+| 主模型 MoBA | P 将 Q/K 按 16 维做正交变换，K 旋转后写入，V 使用 NVFP4 模拟量化再还原到 BF16。原 D 直接以未旋转的 K 同时作为 K/V。分离式 D 在注意力 TP1 时复用 P 的 eager MoBA，按 block 4、TopK 512 访问两个独立缓冲区，保留原有草稿和非分离式路径。必须关闭共享 KV 和解码图。 |
+| KDA 状态 | 37 层，64 头，单头 K64 V128。P 的两个 TP 进程均发送卷积 Q、K、V 分块和按头切分的递推状态，PP 的层号按全局匹配。实测四个源进程记录 TP2 到 TP1 的状态发送，未单独逐元素导出全部层。 |
+| 专家权重 | EP4 本地 W13/W2 暂存于对应参数设备，W4A8 在小端机器按字节交换两个半字节并异或 0x88 形成 Humming 偏移二进制。新旧转换逐位对齐，未做专家 GEMM 全量数值验证。W8A8 草稿在 144 专家时缺少已验证的 AITER 配置，镜像自动选择原生 Triton。 |
+| 精度 | 修改前复述的第二个 token 开始偏离 P。修复后原题七项全过，包含两道图片题、跨 4,096 + 4,096 + 1,227 token 的回忆。四请求并发 4/4。另用相同输入 ID 对照每步单独执行 P 的贪心结果，三题含协议和结束符共 52/52 token 一致。14 次验证中草稿接受 39/42。 |
+| 测试边界 | 容器内 33 项定向测试通过。Mac 63 项通过，4 项需镜像依赖。主模型装载阶段发生过 HIP 分配重试，初始化结束后 D 每卡可用 9.6 GiB 左右。本轮未覆盖跨机 DP8 EP8、缓存命中、图捕获、全量精度和吞吐。 |

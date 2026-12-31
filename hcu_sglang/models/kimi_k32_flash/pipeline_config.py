@@ -12,7 +12,7 @@ from sglang.srt.runtime_context import linear_attn_tp_size
 
 from transformers import PretrainedConfig
 
-from . import ARCHITECTURE, DRAFT_TYPE, MODEL_TYPE, NUM_SPEC_TOKENS
+from . import ARCHITECTURE, DRAFT_ARCHITECTURE, DRAFT_TYPE, MODEL_TYPE, NUM_SPEC_TOKENS, validate_spec
 from .serving import benchmark_mode
 
 
@@ -117,10 +117,38 @@ def around_parse(original, self, model, trust_remote_code, revision=None, **kwar
         return original(self, model, trust_remote_code, revision=revision, **kwargs)
     from sglang.srt.hf_transformers import get_hf_text_config
 
-    config = KimiK32FlashConfig.from_dict(raw, **unused)
+    if DRAFT_ARCHITECTURE in (raw.get("architectures") or ()):
+        from .config import KimiK32FlashConfig as DraftConfig
+
+        config = DraftConfig.from_dict(raw, **unused)
+    else:
+        config = KimiK32FlashConfig.from_dict(raw, **unused)
     config._name_or_path = str(model)
     get_hf_text_config(config)
     return config
+
+
+class _PipelineCheck:
+    speculative_algorithm = "EAGLE"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def __getattr__(self, name):
+        return getattr(self.cfg, name)
+
+
+def around_pipeline_check(original, cfg):
+    if (cfg.speculative_algorithm != "EAGLE3" or cfg.disaggregation_mode != "prefill"
+            or cfg.tp_size != 2 or cfg.pp_size != 2 or cfg.ep_size != 1
+            or cfg.attn_dp_size != 1):
+        return original(cfg)
+    from sglang.srt.arg_groups.model_override_base import model_config_of
+
+    if ARCHITECTURE not in (model_config_of(cfg).hf_config.architectures or ()):
+        return original(cfg)
+    validate_spec(cfg, pd_prefill=True)
+    return original(_PipelineCheck(cfg))
 
 
 def register_hooks():
@@ -137,6 +165,10 @@ def register_hooks():
     HookRegistry.register(
         "sglang.srt.hf_transformers.config.HfModelConfigParser.parse",
         around_parse, HookType.AROUND,
+    )
+    HookRegistry.register(
+        "sglang.srt.arg_groups.validation_hook.check_pipeline_parallel_compat",
+        around_pipeline_check, HookType.AROUND,
     )
     if ARCHITECTURE not in multimodal_model_archs:
         multimodal_model_archs.append(ARCHITECTURE)

@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -74,6 +75,10 @@ def checkpoint_packed_to_humming_words(packed: torch.Tensor) -> torch.Tensor:
     shape = packed.shape
     if shape[-1] % 4 != 0:
         raise ValueError("K/2 must be divisible by 4 (K divisible by 8)")
+    if sys.byteorder == "little" and packed.numel() and packed.ndim >= 2:
+        src = packed.contiguous().view(torch.uint8)
+        swapped = (src >> 4) | (src << 4)
+        return swapped.bitwise_xor_(0x88).view(torch.int32)
     u = packed.contiguous().view(torch.uint8).to(torch.int32)
     hi = (u >> 4) & 15  # even k, two's complement nibble
     lo = u & 15  # odd k

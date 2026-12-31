@@ -377,6 +377,13 @@ class KimiK32RecipeTests(unittest.TestCase):
                 ("", ["--tp", "2", "--pp=2"], True),
                 ("", ["--tp-size", "8", "--attn-dp-size", "8", "--ep-size", "8"], False),
                 ("decode", ["--tp", "8", "--pp", "1"], False),
+                ("", [
+                    "--tp-size", "4", "--attn-dp-size", "4", "--ep-size", "4",
+                    "--disaggregation-mode", "decode", "--speculative-algorithm", "EAGLE3",
+                    "--speculative-num-steps", "3", "--speculative-eagle-topk", "1",
+                    "--speculative-num-draft-tokens", "4", "--speculative-draft-model-path", "/draft",
+                    "--speculative-draft-model-quantization", "compressed-tensors",
+                ], False),
             ):
                 args = common + options
                 with self.subTest(mode=mode, options=options), patch.dict(
@@ -390,11 +397,198 @@ class KimiK32RecipeTests(unittest.TestCase):
                         self.assertEqual(recipe["env"]["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
                     else:
                         self.assertEqual(name, "kimi-k32-flash-w4a8_decode_dp8ep8.yaml")
+                        if "--disaggregation-mode" in options:
+                            parsed = recipes.parse_launch_args(args)
+                            env, _ = recipes.resolve(recipe, parsed, inherited={})
+                            self.assertEqual(env["SGLANG_W4A8_TPMOE_BACKEND"], "aiter")
+                            self.assertTrue(env["SGLANG_KIMI32_EXPERTS_IMPL"].endswith(":KimiMegaMoEExperts"))
+                            parsed["disaggregation_mode"] = "prefill"
+                            self.assertIsNone(recipes.select_recipe(tmp, parsed))
 
         with patch.dict(os.environ, {
             "HCU_K32_BENCHMARK": "", "SGLANG_PP_LAYER_PARTITION": "23,22",
         }), patch.object(sys, "argv", ["worker"]):
             self.assertTrue(use_pipeline_model())
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "requires PyTorch")
+    def test_pd_w4a8_expert_repack(self):
+        import torch
+
+        from hcu_sglang.models.kimi_k32_flash.repack_k32_w4a8 import (
+            checkpoint_packed_to_humming_words, humming_words_to_checkpoint_packed,
+        )
+
+        for device in (["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]):
+            raw = torch.arange(256, device=device).to(torch.uint8)
+            for src in (raw.reshape(4, 8, 8), raw.reshape(8, 32).T.view(torch.int8)):
+                data = src.contiguous().view(torch.uint8).int()
+                byte = ((data >> 4) ^ 8) | (((data & 15) ^ 8) << 4)
+                shifts = torch.arange(4, device=device) * 8
+                expected = (byte.unflatten(-1, (-1, 4)) << shifts).sum(-1).int()
+                packed = checkpoint_packed_to_humming_words(src)
+                self.assertTrue(torch.equal(packed, expected))
+                decoded = humming_words_to_checkpoint_packed(packed)
+                self.assertTrue(torch.equal(decoded, src.view(torch.int8)))
+
+    @unittest.skipUnless(importlib.util.find_spec("sglang"), "requires SGLang")
+    def test_pd_moba_reuses_prefill_values_at_verify(self):
+        from unittest.mock import patch
+
+        import torch
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from hcu_sglang.models.kimi_k32_flash import moba
+
+        torch.manual_seed(43)
+        q = torch.randn(16, 2, 256)
+        k = torch.randn(16, 1, 256)
+        v = moba._nvfp4_values(k)
+        self.assertFalse(torch.equal(k, v))
+        expected, _ = moba._attend(q, k[:, 0], v[:, 0], 4, 512)
+        order = torch.randperm(16)
+        keys, values = torch.zeros_like(k), torch.zeros_like(v)
+        keys[order[:12]], values[order[:12]] = k[:12], v[:12]
+
+        def store(layer, loc, new_keys, new_values):
+            keys[loc], values[loc] = new_keys, new_values
+
+        pool = SimpleNamespace(req_to_token=order[None, :])
+        router = SimpleNamespace(
+            read=lambda _: SimpleNamespace(kv=lambda: (keys, values)),
+            layer=lambda _: SimpleNamespace(store=store),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY, batch_size=1,
+            req_pool_indices=torch.tensor([0]), positions=torch.arange(12, 16),
+            spec_info=SimpleNamespace(draft_token_num=4),
+        )
+        with patch.object(moba, "get_kv_layers", return_value=router), patch.object(
+            moba, "get_req_to_token_pool", return_value=pool
+        ), patch.object(moba.KVWriteLoc, "for_batch", return_value=order[12:]), patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=False
+        ):
+            result = moba._paged_moba(
+                SimpleNamespace(layer_id=5), q[12:], k[12:], batch, 4, 512, None, None
+            )
+        torch.testing.assert_close(result, expected[12:])
+        torch.testing.assert_close(keys[order], k)
+        torch.testing.assert_close(values[order], v)
+        batch._original_forward_mode = ForwardMode.IDLE
+        self.assertIs(moba.KimiK32DecodeMoBA.forward(None, None, q, batch), q)
+
+    def test_pd_eagle3_recipe_and_runtime(self):
+        import os
+        from unittest.mock import patch
+
+        from hcu_sglang import recipes
+        from hcu_sglang.models.kimi_k32_flash.serving import validate_runtime
+
+        spec = SimpleNamespace(
+            speculative_algorithm="EAGLE3", speculative_num_steps=3, speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4, speculative_draft_model_path="/draft",
+            speculative_draft_model_quantization="compressed-tensors",
+        )
+        parallel = SimpleNamespace(
+            pp_size=2, tp_size=2, moe_ep_size=1, attn_dp_size=1,
+            attn_cp_size=1, attn_dcp_size=1, moe_dp_size=1,
+        )
+        memory = SimpleNamespace(enable_unified_memory=False)
+        env = {"HCU_K32_BENCHMARK": "", "SGLANG_W4A8_TPMOE_BACKEND": "aiter"}
+        with patch.dict(os.environ, env), tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "config.json").write_text(json.dumps(_k32_checkpoint_config()))
+            args = dict(
+                tp_size="2", pp_size="2", disaggregation_mode="prefill",
+                dtype="bfloat16", quantization="slimquant_w4a8_marlin",
+                linear_attn_prefill_backend="triton",
+                **{k: str(v) for k, v in vars(spec).items()},
+            )
+            self.assertEqual(recipes.select_recipe(tmp, args)[0], "kimi-k32-flash-w4a8.yaml")
+            validate_runtime(parallel, memory, spec, disaggregation_mode="prefill")
+            for mode in ("null", "decode"):
+                with self.assertRaises(ValueError):
+                    validate_runtime(parallel, memory, spec, disaggregation_mode=mode)
+            for k, v in (("speculative_num_steps", 2), ("speculative_eagle_topk", 2),
+                         ("speculative_num_draft_tokens", 3), ("speculative_draft_model_path", ""),
+                         ("speculative_draft_model_quantization", "unquant")):
+                with self.subTest(k=k), patch.object(spec, k, v), self.assertRaises(ValueError):
+                    validate_runtime(parallel, memory, spec, disaggregation_mode="prefill")
+            with patch.dict(os.environ, {"HCU_K32_BENCHMARK": "prefill"}):
+                with self.assertRaises(ValueError):
+                    validate_runtime(parallel, memory, spec, disaggregation_mode="prefill")
+
+    @unittest.skipUnless(importlib.util.find_spec("sglang"), "requires SGLang")
+    def test_pd_eagle3_validation_preserves_native_constraints(self):
+        from unittest.mock import patch
+
+        from sglang.srt.arg_groups.validation_hook import check_pipeline_parallel_compat
+        from hcu_sglang.models.kimi_k32_flash import ARCHITECTURE
+        from hcu_sglang.models.kimi_k32_flash.pipeline_config import around_pipeline_check
+
+        cfg = SimpleNamespace(
+            tp_size=2, pp_size=2, ep_size=1, attn_dp_size=1, disaggregation_mode="prefill",
+            enable_multi_layer_eagle=False, speculative_algorithm="EAGLE3",
+            speculative_num_steps=3, speculative_eagle_topk=1, speculative_num_draft_tokens=4,
+            speculative_draft_model_path="/draft", speculative_draft_model_quantization="compressed-tensors",
+            disable_overlap_schedule=True, scheduler_recv_interval=1, min_free_slots_delay=None,
+        )
+        model = SimpleNamespace(hf_config=SimpleNamespace(architectures=[ARCHITECTURE]))
+        with patch("sglang.srt.arg_groups.model_override_base.model_config_of", return_value=model):
+            around_pipeline_check(check_pipeline_parallel_compat, cfg)
+            self.assertEqual(cfg.speculative_algorithm, "EAGLE3")
+            for name, value in (("disable_overlap_schedule", False), ("enable_multi_layer_eagle", True),
+                                ("scheduler_recv_interval", 2), ("disaggregation_mode", "null")):
+                with patch.object(cfg, name, value), self.assertRaises(AssertionError):
+                    around_pipeline_check(check_pipeline_parallel_compat, cfg)
+            model.hf_config.architectures = ["Other"]
+            with self.assertRaises(AssertionError):
+                around_pipeline_check(check_pipeline_parallel_compat, cfg)
+
+    @unittest.skipUnless(importlib.util.find_spec("sglang"), "requires SGLang")
+    def test_pp_eagle3_passes_aux_and_image_to_tail(self):
+        from unittest.mock import patch
+
+        import torch
+        from hcu_sglang.models.kimi_k32_flash import pipeline
+
+        def run_stage(first, proxy=None):
+            def layer(x, blocks, batch):
+                if int(x.item()) % 8 == 0:
+                    blocks.append(x)
+                return x + 1
+
+            def identity(x):
+                return x
+
+            group = SimpleNamespace(is_first_rank=first, is_last_rank=not first)
+            body = SimpleNamespace(
+                start_layer=0 if first else 23, end_layer=23 if first else 45,
+                block_size=8, pp_group=group, layers=[layer] * 45, norm=identity,
+                output_attn_res_norm=None, output_attn_res_proj=None, eps=0,
+            )
+            lm = SimpleNamespace(model=body, config=SimpleNamespace(num_hidden_layers=45))
+            pipeline.KimiK32FlashForConditionalGeneration.set_eagle3_layers_to_capture(
+                SimpleNamespace(language_model=lm), [7, 23, 44],
+            )
+            batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
+                mm_input_embeds=torch.tensor([123]) if first else None,
+            )
+            with patch.object(pipeline, "_mix", side_effect=lambda x, *args: x + 100), \
+                    patch.object(pipeline, "get_parallel", return_value=SimpleNamespace(attn_dp_size=1)), \
+                    patch.object(pipeline, "benchmark_mode", return_value=""):
+                out = pipeline.TextBody._forward_layers(
+                    body, None, None, batch, torch.tensor([0]) if first else None, proxy,
+                )
+            return out, batch
+
+        proxy, _ = run_stage(True)
+        self.assertEqual(proxy["eagle3_7"].item(), 8)
+        (out, aux), batch = run_stage(False, proxy)
+        self.assertEqual(out.item(), 145)
+        self.assertEqual([x.item() for x in aux], [8, 24, 145])
+        self.assertEqual(batch.mm_input_embeds.item(), 123)
+        del proxy.tensors["eagle3_7"]
+        with self.assertRaises(KeyError):
+            run_stage(False, proxy)
 
     def test_recipe_env_precedence_and_precision_switch(self):
         from hcu_sglang import recipes

@@ -195,6 +195,7 @@ def _pp_store(queue):
 
 
 def _pp_bootstrap(queue, reqs):
+    from sglang.srt.distributed.communication_tags import P2PTag
     from sglang.srt.disaggregation.base.conn import KVPoll
     from sglang.srt.disaggregation.utils import (
         _poll_with_failure_injection_pp,
@@ -228,6 +229,7 @@ def _pp_bootstrap(queue, reqs):
         queue.pp_rank,
         queue.pp_size,
         queue.pp_poll_send_window,
+        P2PTag.DISAGG_BOOTSTRAP_PP_SYNC,
     )
     by_key = {_key(r): r for r in reqs}
     for key, poll in frame:
@@ -386,6 +388,8 @@ def pp_get_rids(original, scheduler, req_queue, is_send, *poll_statuses_group):
 def prefill_transfers(original, scheduler, rids_to_check=None):
     if not _align(scheduler.disagg_prefill_transfer_queue, _groups(scheduler)):
         return []
+    if rids_to_check is None:
+        return original(scheduler)
     return original(scheduler, rids_to_check)
 
 

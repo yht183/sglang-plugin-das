@@ -12,10 +12,19 @@ _draft_group = ContextVar("hcu_pd_draft_group", default=None)
 def _pd_eagle():
     from sglang.srt.runtime_context import get_disagg, get_spec
 
-    return (
-        get_disagg().disaggregation_mode == "prefill"
-        and get_spec().speculative_algorithm == "EAGLE"
-    )
+    if get_disagg().disaggregation_mode != "prefill":
+        return False
+    algorithm = get_spec().speculative_algorithm
+    if algorithm == "EAGLE3":
+        from sglang.srt.runtime_context import get_parallel, process_model_config
+
+        from hcu_sglang.models.kimi_k32_flash import ARCHITECTURE
+
+        parallel = get_parallel()
+        return (parallel.pp_size == parallel.tp_size == 2
+                and parallel.attn_dp_size == parallel.moe_ep_size == 1
+                and ARCHITECTURE in (process_model_config().hf_config.architectures or ()))
+    return algorithm == "EAGLE"
 
 
 def prepare_cp_inputs(model, batch, input_embeds=None, pp_proxy_tensors=None, **kwargs):

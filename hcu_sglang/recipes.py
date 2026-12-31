@@ -123,6 +123,20 @@ _BUILTIN_RECIPES = {
                     "has_draft_path": False,
                 },
                 {
+                    "k32_benchmark": [None, ""],
+                    "disaggregation_mode": "prefill",
+                    "tp_size": "2",
+                    "pp_size": "2",
+                    "ep_size": "1",
+                    "attn_dp_size": "1",
+                    "speculative_algorithm": "EAGLE3",
+                    "speculative_num_steps": "3",
+                    "speculative_eagle_topk": "1",
+                    "speculative_num_draft_tokens": "4",
+                    "speculative_draft_model_quantization": [None, "compressed-tensors"],
+                    "has_draft_path": True,
+                },
+                {
                     "k32_benchmark": "prefill",
                     "match_any": [
                         {"tp_size": ["4", "8"], "ep_size": ["1", "2"], "pp_size": "1",
@@ -171,14 +185,33 @@ _BUILTIN_RECIPES = {
                 "slimquant_w4a8",
             ],
             "pp_size": "1",
-            # Staging TP8 (EP1) and the target DP8EP8 deployment
-            # (tp=8, attn_dp=8, ep=8). Both use one 8-card node.
             "match_any": [
                 {"tp_size": "8", "ep_size": "1"},
                 {"tp_size": "8", "ep_size": "8"},
+                {
+                    "disaggregation_mode": "decode",
+                    "tp_size": "4",
+                    "attn_dp_size": "4",
+                    "ep_size": "4",
+                    "k32_benchmark": [None, ""],
+                    "speculative_algorithm": "EAGLE3",
+                    "speculative_num_steps": "3",
+                    "speculative_eagle_topk": "1",
+                    "speculative_num_draft_tokens": "4",
+                    "speculative_draft_model_quantization": "compressed-tensors",
+                    "has_draft_path": True,
+                },
             ],
         },
         "auto": {
+            "SGLANG_W4A8_TPMOE_BACKEND": {
+                "when": {"ep_size": "4"},
+                "value": "aiter",
+            },
+            "SGLANG_KIMI32_EXPERTS_IMPL": {
+                "when": {"ep_size": "4"},
+                "value": "hcu_sglang.models.kimi_k32_flash.megamoe_experts:KimiMegaMoEExperts",
+            },
             "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": {
                 "when": {"moe_a2a_backend": "deepep"},
                 "value": "256",
@@ -439,6 +472,7 @@ def describe_checkpoint(config: dict, args: dict | None = None) -> dict:
         "moe_runner_backend": args.get("moe_runner_backend", "auto"),
         "linear_attn_prefill_backend": args.get("linear_attn_prefill_backend"),
         "k32_benchmark": os.getenv("HCU_K32_BENCHMARK"),
+        "disaggregation_mode": args.get("disaggregation_mode"),
         "speculative_algorithm": args.get("speculative_algorithm"),
         "speculative_num_steps": args.get("speculative_num_steps"),
         "speculative_eagle_topk": args.get("speculative_eagle_topk"),

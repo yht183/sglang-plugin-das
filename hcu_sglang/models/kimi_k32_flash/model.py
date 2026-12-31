@@ -22,6 +22,7 @@ from sglang.srt.distributed.parallel_state import (
 )
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_server_args,
     linear_attn_parallel_group,
@@ -790,6 +791,12 @@ class KimiK32FlashDecoderLayer(nn.Module):
                 layer_idx,
                 quant_config=quant_config,
                 prefix=add_prefix("self_attn", prefix),
+            )
+        elif get_disagg().disaggregation_mode == "decode" and get_parallel().attn_tp_size == 1:
+            from .moba import KimiK32DecodeMoBA
+
+            self.self_attn = KimiK32DecodeMoBA(
+                config, layer_idx, quant_config, add_prefix("self_attn", prefix)
             )
         else:
             self.self_attn = KimiK32FlashAttention(

@@ -63,13 +63,16 @@ def fast_prefill():
     return benchmark_mode() == "prefill"
 
 
-def validate_runtime(parallel, memory, spec):
+def validate_runtime(parallel, memory, spec, *, disaggregation_mode=None):
     mode = benchmark_mode()
     serving_pp = (
         not mode and parallel.pp_size == parallel.tp_size == 2
         and parallel.moe_ep_size == parallel.attn_dp_size == 1
-        and not spec.speculative_algorithm and not spec.speculative_draft_model_path
     )
+    if serving_pp and (spec.speculative_algorithm or spec.speculative_draft_model_path):
+        if disaggregation_mode != "prefill":
+            raise ValueError("K3.2 PP2 with EAGLE3 requires a disaggregated prefill worker")
+        validate_spec(spec, pd_prefill=True)
     if any(size != 1 for size in (
         parallel.attn_cp_size, parallel.attn_dcp_size, parallel.moe_dp_size,
     )):
@@ -84,7 +87,7 @@ def validate_runtime(parallel, memory, spec):
         if os.getenv("SGLANG_W4A8_TPMOE_BACKEND") != "aiter":
             raise ValueError("K3.2 PP, DP and EP require the AITER MoE backend")
         if mode != "prefill" and not serving_pp:
-            raise ValueError("K3.2 pipeline serving requires TP2 PP2 EP1 without a draft model")
+            raise ValueError("K3.2 pipeline serving requires TP2 PP2 EP1")
         if parallel.pp_size > 1 and (parallel.pp_size != 2 or parallel.tp_size not in (2, 4, 8)
                                     or parallel.moe_ep_size != 1):
             raise ValueError("K3.2 pipeline prefill requires PP2 with TP2, TP4 or TP8 and EP1")
