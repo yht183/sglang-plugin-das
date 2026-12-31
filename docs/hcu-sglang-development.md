@@ -9148,6 +9148,13 @@ B 比 A1、A2 分别节省 15.5% 和 23.9%。A2 与 B 的页缓存清理耗时�
 
 运行 `python3 -m unittest discover -s tests -p 'test_kimi_k32*.py'` 和 `python3 -m unittest tests.test_owned_model_registry tests.test_runtime_owned_sources tests.test_around_hook_pairs`，52 项通过。全仓本地环境仍有缺依赖和两个既有量化测试失败，未新增失败。DP8EP8 与 Eagle3 仅检查了配方和主、草稿类分派，没有复测完整 Decode 服务、投机接受率或多模态数据集。
 
+## 2026-12-31 Kimi-K3.2-Flash Eagle3 批量 MQA 请求隔离
+
+- SGLang 1.0.1 在图捕获时将 VERIFY 和 DRAFT_EXTEND 的 Q/O 偏移存入 int64 缓冲。LightOP 的共享 KV 内核按 int32 读取裸指针，导致多个请求争写同一输出行，后续行漏写。`e2e_hooks.py` 在 `_mqa_verify_fwd` 调用前将非空偏移转为连续 int32。`prefill.py` 另将 DP8 模型的四维 A_log 展平，满足原生 FlashKDA 的逐头参数约定。
+- 在 gfx936 上对两条路径分别回放 B=1 至 8。旧版 int64 输入在 B>1 时每次漏写，B=8 时漏写第 16 至 31 行。修复后与 FP32 因果注意力的最小逐行余弦为 0.999996。K32、模型归属和 Hook 相关单测 54 项及离线结构门禁通过。
+- 使用 adapter-das `efc73e4`，保持 W15、共享 KV、原生页表开关与 K32 融合配置。DP8EP8 真实投机数学题并发 16 和 64 分别答对 32/32 和 64/64。OCRBench 前 64 题答对 63 题，独立全量并发 64 答对 868/1000，错误数 0，题号 658 返回 HTTP 200 并答对 1796。按 122,720 轮验证加权的接受长度为 2.24965。题号 157 达到长度上限，计为错题。
+- 本次只验证上述真实投机配置，未复测 MMMU、模拟接受性能或多轮采样方差。
+
 ## Kimi K3.2 Flash 的分离式 PP2 Prefill 与 EAGLE3
 
 2026-12-31 在 SGLang 1.0.1、DTK 26.10、gfx936 上验证了 Prefill 节点。基线为 plugin `0146ecad` 与 adapter `efc73e4f`。常规 PP2 服务和模拟前缀测速继续使用原配置。实际分离式 Prefill 使用 W4A8 v2 主模型与独立的单层 W8A8 草稿，清除 `HCU_K32_BENCHMARK`，使用以下参数。

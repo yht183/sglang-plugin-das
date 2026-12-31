@@ -136,6 +136,33 @@ class KimiK32FlashOwnershipTests(unittest.TestCase):
 
 
 class KimiK32ArchitectureTests(unittest.TestCase):
+    def test_native_kda_flattens_head_parameters(self):
+        from unittest import mock
+
+        try:
+            import torch
+            import triton
+        except ModuleNotFoundError:
+            self.skipTest("requires torch and triton")
+        prefill = _load_module("k32_prefill_test", PACKAGE / "prefill.py")
+        flash = mock.Mock()
+        q = torch.empty(1, 2, 64, 64, dtype=torch.bfloat16)
+        v = torch.empty(1, 2, 64, 128, dtype=q.dtype)
+        heads = torch.arange(64, dtype=torch.float32)
+        if "flash_kda" in sys.modules:
+            self.addCleanup(sys.modules.__setitem__, "flash_kda", sys.modules["flash_kda"])
+        else:
+            self.addCleanup(sys.modules.pop, "flash_kda", None)
+        sys.modules["flash_kda"] = flash
+        for a_log in (heads, heads.view(1, 1, 64, 1)):
+            prefill.native_kda(
+                q, q, v, q, q[..., 0], a_log, torch.zeros(4096),
+                torch.empty(1, 64, 128, 64), torch.tensor([0]), None,
+            )
+            actual = flash.fwd.call_args.args[7]
+            self.assertTrue(actual.is_contiguous())
+            torch.testing.assert_close(actual, heads)
+
     def test_layer_index_mapping_is_one_based(self):
         # KimiLinearConfig.is_kda_layer uses (layer_idx + 1) in kda_layers.
         kda0 = [i for i in range(LAYERS) if (i + 1) in KDA_LAYERS]
@@ -648,6 +675,44 @@ class KimiK32ModelRegistryTests(unittest.TestCase):
 class KimiK32HooksTests(unittest.TestCase):
     def setUp(self):
         self.hooks = _load_module("k32_hooks_under_test", PACKAGE / "hooks.py")
+
+    def test_mqa_verify_packs_graph_row_offsets_as_int32(self):
+        from unittest import mock
+
+        try:
+            import torch
+        except ModuleNotFoundError:
+            self.skipTest("requires torch CPU tensors")
+        hooks = _load_module("k32_e2e", PACKAGE / "e2e_hooks.py")
+        kernel = mock.Mock()
+        kernel.default_num_splits.return_value = 64
+        hooks._MQA_MOD = kernel
+        q = torch.empty((8, 32, 256), dtype=torch.bfloat16)
+        k = torch.empty((8, 1, 256), dtype=torch.bfloat16)
+        kv_indptr = torch.tensor([0, 3, 8], dtype=torch.int32)
+        indices = torch.arange(8)
+        for mode in ("VERIFY", "DRAFT_EXTEND"):
+            for offsets in (
+                torch.arange(0, 12, 4),
+                torch.arange(0, 12, 4, dtype=torch.int32),
+                torch.arange(12, dtype=torch.int32)[::4],
+                None,
+            ):
+                with self.subTest(mode=mode, offsets=offsets):
+                    self.assertTrue(hooks._mqa_verify_fwd(
+                        q, k, k, torch.empty_like(q), k, k, offsets, kv_indptr,
+                        indices, None, True, None, 4, 1., 1., 1 / 16, _mode_tag=mode,
+                    ))
+                    args = kernel.mqa_shared_kv_forward.call_args.kwargs
+                    self.assertIs(args["kv_indptr"], kv_indptr)
+                    self.assertIs(args["kv_indices"], indices)
+                    actual = args["qo_indptr"]
+                    if offsets is None:
+                        self.assertIsNone(actual)
+                    else:
+                        self.assertEqual(actual.dtype, torch.int32)
+                        self.assertTrue(actual.is_contiguous())
+                        self.assertEqual(actual.tolist(), [0, 4, 8])
 
     def test_register_targets_cover_staging_patches(self):
         source = (PACKAGE / "hooks.py").read_text(encoding="utf-8")

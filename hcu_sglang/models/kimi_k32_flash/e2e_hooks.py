@@ -334,6 +334,8 @@ def _mqa_verify_fwd(
         return False
     mod = _get_mqa_mod()
     ns = _resolve_num_splits(mod, B, 4)
+    if qo_indptr is not None:
+        qo_indptr = qo_indptr.to(dtype=torch.int32).contiguous()
     mod.mqa_shared_kv_forward(
         q=q,
         kv_buffer=k_buffer,
